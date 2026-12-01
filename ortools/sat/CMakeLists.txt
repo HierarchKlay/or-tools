@@ -99,8 +99,11 @@ if(BUILD_CXX_TESTING)
 endif()
 
 if(NOT EMSCRIPTEN)
-  add_executable(continuous_presolve continuous_presolve_main.cc)
-  target_link_libraries(continuous_presolve PRIVATE ${PROJECT_NAMESPACE}::ortools)
+  ortools_cxx_binary(
+    NAME continuous_presolve
+    SOURCES continuous_presolve_main.cc
+    LINK_LIBRARIES ${PROJECT_NAMESPACE}::ortools
+  )
 endif()
 
 # Sat Runner
