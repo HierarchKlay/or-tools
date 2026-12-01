@@ -16,7 +16,7 @@ build-real/bin/continuous_presolve < tools/continuous_presolve/mixed_max.textpro
 ctest --test-dir build-real --output-on-failure -R '^cxx_sat_continuous_presolve_test$'
 ```
 
-样例包含 `x + z = 2.5` 和 `peak = max(x,z)`。预期输出将连续变量 `x` 固定到 0.5、整数 `z` 固定到 2、连续变量 `peak` 固定到 2。CLI 从标准输入读取 textproto，成功写出残余模型并返回 0；输入无效返回 2；证明不可行返回 3。返回模型只表示尚未证伪。
+样例包含 `x + z = 2.5` 和 `peak = max(x,z)`。预期输出将连续变量 `x` 固定到 0.5、整数 `z` 固定到 2、连续变量 `peak` 固定到 2。CLI 从标准输入读取 textproto，成功写出残余模型并返回 0；输入无效或浮点运行模式不满足要求时返回 2；证明不可行返回 3。返回模型只表示尚未证伪。
 
 在远程 CLion 新建 Debug CMake profile，沿用上面的依赖选项。选择 `continuous_presolve` 可执行目标，在 Run/Debug Configuration 的 **Redirect input from** 中选样例文件。在 `PresolveContinuousCpModel`、`Propagate` 或 `PropagateMaximum` 的函数体内设断点。也可以直接调试 `sat_continuous_presolve_test`，以 `--gtest_filter=ContinuousPresolveTest.MixedRowPropagatesBackToTheRealVariable` 选中单个测试。
 

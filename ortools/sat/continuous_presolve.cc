@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cfenv>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -35,22 +36,6 @@ static_assert(std::numeric_limits<double>::is_iec559 &&
               std::numeric_limits<double>::digits == 53);
 constexpr double kInf = std::numeric_limits<double>::infinity();
 using Bounds = ClosedRealInterval;
-
-bool SupportsOutwardRounding() {
-#if defined(__FAST_MATH__) || defined(_M_FP_FAST) || \
-    (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0)
-  // Reassociation may discard the rounding residual even with a normal fenv.
-  return false;
-#else
-  // IEEE gradual underflow is needed for the signs of very small residuals.
-  // Volatile operands also exercise the calling thread's flush-to-zero and
-  // denormals-are-zero modes instead of a compile-time constant evaluation.
-  volatile double min_normal = std::numeric_limits<double>::min();
-  volatile double min_subnormal = std::numeric_limits<double>::denorm_min();
-  return std::fegetround() == FE_TONEAREST && min_normal * 0.5 > 0.0 &&
-         min_subnormal * 0x1p52 == min_normal;
-#endif
-}
 
 // Outward-rounded arithmetic for binary64 endpoints. Every coefficient is an
 // integer. It may need TWO doubles to enclose it above 2^53.
@@ -83,6 +68,28 @@ double AddBound(double a, double b, bool upper) {
     return std::nextafter(s, upper ? kInf : -kInf);
   }
   return s;
+}
+
+bool SupportsOutwardRounding() {
+#if !defined(FLT_EVAL_METHOD) || \
+    (FLT_EVAL_METHOD != 0 && FLT_EVAL_METHOD != 1) || \
+    defined(__FAST_MATH__) || defined(_M_FP_FAST) || \
+    (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0)
+  // x87 extended intermediates and reassociation can both lose the stored
+  // binary64 rounding residual, even when the thread rounds to nearest.
+  return false;
+#else
+  // Volatile inputs exercise this thread's underflow modes and the compiled
+  // addition, including compilers with individual reassociation flags.
+  volatile double min_normal = std::numeric_limits<double>::min();
+  volatile double min_subnormal = std::numeric_limits<double>::denorm_min();
+  volatile double one = 1.0;
+  volatile double small = 0x1p-54;
+  return std::fegetround() == FE_TONEAREST && min_normal * 0.5 > 0.0 &&
+         min_subnormal * 0x1p52 == min_normal &&
+         AddBound(one, small, true) == std::nextafter(1.0, kInf) &&
+         AddBound(-one, -small, false) == std::nextafter(-1.0, -kInf);
+#endif
 }
 
 Bounds Add(Bounds a, Bounds b) {
@@ -283,8 +290,8 @@ absl::StatusOr<ContinuousPresolveResult> PresolveContinuousCpModel(
   }
   if (!SupportsOutwardRounding()) {
     return absl::FailedPreconditionError(
-        "presolve requires IEEE binary64, round-to-nearest, gradual underflow "
-        "and compilation without fast-math");
+        "presolve requires binary64 evaluation of double intermediates, "
+        "round-to-nearest, gradual underflow, and rounding-safe arithmetic");
   }
   const std::string error = ValidateMixedCpModel(input);
   if (!error.empty()) return absl::InvalidArgumentError(error);
