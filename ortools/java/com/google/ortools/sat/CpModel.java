@@ -137,6 +137,81 @@ public final class CpModel {
     return new IntVar(modelBuilder, index);
   }
 
+  /** Creates a continuous variable on the closed interval [lb, ub]. */
+  public RealVar newRealVar(double lb, double ub, String name) {
+    return newRealVarFromIntervals(new double[] {lb, ub}, name);
+  }
+
+  /** Creates a real variable from nonempty, sorted, disjoint closed intervals. */
+  public RealVar newRealVarFromIntervals(double[] endpoints, String name) {
+    if (endpoints.length == 0) {
+      throw new IllegalArgumentException("A variable domain must be nonempty");
+    }
+    RealDomainProto domain = realDomain(endpoints);
+    IntegerVariableProto variable =
+        IntegerVariableProto.newBuilder().setName(name).setRealDomain(domain).build();
+    int index = modelBuilder.getVariablesCount();
+    modelBuilder.addVariables(variable);
+    return new RealVar(modelBuilder, index);
+  }
+
+  /** Rebuilds a real variable from an index, for example after cloning its model. */
+  public RealVar getRealVarFromProtoIndex(int index) {
+    return new RealVar(modelBuilder, index);
+  }
+
+  /** Adds lb &lt;= sum(coeffs[i] * vars[i]) &lt;= ub, with binary64 RHS endpoints. */
+  public Constraint addRealLinearConstraint(
+      NumericVariable[] vars, long[] coeffs, double lb, double ub) {
+    return addRealLinearConstraintInDomain(vars, coeffs, 0, lb, ub);
+  }
+
+  /**
+   * Restricts sum(coeffs[i] * vars[i]) + offset to the union of the supplied real intervals.
+   * Bounds are ordered, disjoint lower/upper pairs. An empty list encodes a false constraint.
+   * A nonzero offset uses a shared integer variable fixed at one.
+   */
+  public Constraint addRealLinearConstraintInDomain(
+      NumericVariable[] vars, long[] coeffs, long offset, double... endpoints) {
+    if (vars.length != coeffs.length) {
+      throw new MismatchedArrayLengths("addRealLinearConstraintInDomain", "vars", "coeffs");
+    }
+    LinearConstraintProto.Builder row =
+        LinearConstraintProto.newBuilder().setRealDomain(realDomain(endpoints));
+    for (int i = 0; i < vars.length; ++i) {
+      int index = vars[i].getIndex();
+      if (index < 0 || index >= modelBuilder.getVariablesCount()
+          || vars[i].getModelBuilder() != modelBuilder) {
+        throw new IllegalArgumentException("Variable does not belong to this model");
+      }
+      row.addVars(index).addCoeffs(coeffs[i]);
+    }
+    // Keep the offset in int64 even when it is larger than the exact range of binary64.
+    if (offset != 0) {
+      row.addVars(newConstant(1).getIndex()).addCoeffs(offset);
+    }
+    Constraint ct = new Constraint(modelBuilder);
+    ct.getBuilder().setLinear(row);
+    return ct;
+  }
+
+  private static RealDomainProto realDomain(double[] endpoints) {
+    if ((endpoints.length & 1) != 0) {
+      throw new IllegalArgumentException("Expected lower/upper endpoint pairs");
+    }
+    RealDomainProto.Builder domain = RealDomainProto.newBuilder();
+    for (int i = 0; i < endpoints.length; i += 2) {
+      double lo = endpoints[i];
+      double hi = endpoints[i + 1];
+      if (!(lo <= hi) || lo == Double.POSITIVE_INFINITY || hi == Double.NEGATIVE_INFINITY
+          || (i > 0 && lo <= endpoints[i - 1])) {
+        throw new IllegalArgumentException("Expected sorted, non-overlapping real intervals");
+      }
+      domain.addIntervals(lo).addIntervals(hi);
+    }
+    return domain.build();
+  }
+
   // Boolean Constraints.
 
   /** Adds {@code Or(literals) == true}. */

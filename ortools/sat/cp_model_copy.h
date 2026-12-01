@@ -225,6 +225,8 @@ class ModelCopyHelper {
 //
 // When first_copy is true, this is also responsible for canonicalizing the
 // user-given model so that we don't have to handle all corner cases after this.
+// This lower-level variable-remapping API uses integer substitutions. Use
+// CopyModel or CopyModelAdvanced to copy a model with continuous domains.
 class ModelCopy {
  public:
   // If `variable_mapping` is not empty, it is applied to all variable
@@ -496,12 +498,19 @@ class ModelCopy {
 // This should only be called on the first copy of the user given model.
 // Note that this reorders all constraints that use intervals last. We lose the
 // user-defined order, but hopefully that should not matter too much.
+// For validated mixed models the copy instead preserves all variable and
+// constraint IDs, including forward interval references. It does no integer
+// substitutions and preserves typed hints and objective coefficients.
 FeasibilityStatus CopyModel(const CpModelProto& in_proto,
                             bool clear_internal_fields, CpModelProto* out_proto,
                             Model* model);
 
 // Same as CopyModel() except that variable domains are read from domains and
-// constraints might be filtered. Returns kUnsat if the model is infeasible,
+// constraints might be filtered. Mixed models intersect supplied domains with
+// the input domains and keep the original variable IDs. A filtered interval
+// maps to -1 and its scheduling references are removed. Symmetry information
+// is dropped if constraints or domains actually change.
+// Returns kUnsat if the model is infeasible,
 // kCopyTimeLimitReached if the time limit is reached, or kOk otherwise.
 CopyStatus CopyModelAdvanced(const CpModelProto& in_proto,
                              bool clear_internal_fields,

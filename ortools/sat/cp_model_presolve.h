@@ -45,7 +45,9 @@
 namespace operations_research {
 namespace sat {
 
-// Presolves the initial content of presolved_model.
+// Presolves the initial content of presolved_model. When real domains are
+// present, propagation retains the original constraints and variable IDs. The
+// mapping model then carries the tightened domains with an identity mapping.
 //
 // This also creates a mapping model that encodes the correspondence between the
 // two problems. This works as follows:

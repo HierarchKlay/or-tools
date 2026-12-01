@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -55,6 +56,10 @@ OR_DLL ABSL_DECLARE_FLAG(bool, cp_model_dump_submodels);
 
 namespace operations_research {
 namespace sat {
+
+// True if the model uses any part of the continuous-domain schema, including
+// a real row or objective domain over integer variables, or typed real hints.
+bool HasContinuousDomain(const CpModelProto& model);
 
 // Small utility functions to deal with negative variable/literal references.
 inline int NegatedRef(int ref) { return -ref - 1; }
@@ -248,19 +253,6 @@ inline void RemoveVariablesFromInterval(const CpModelProto& model_proto,
   for (const int var : ct.interval().end().vars()) output.Clear(var);
 }
 
-// Returns true if a proto.domain() contains the given value.
-// The domain is expected to be encoded as a sorted disjoint interval list.
-template <typename ProtoWithDomain>
-bool DomainInProtoContains(const ProtoWithDomain& proto, int64_t value) {
-  if constexpr (requires { proto.has_real_domain(); }) {
-    CHECK(!proto.has_real_domain()) << "Integer domain required";
-  }
-  for (int i = 0; i < proto.domain_size(); i += 2) {
-    if (value >= proto.domain(i) && value <= proto.domain(i + 1)) return true;
-  }
-  return false;
-}
-
 // Serializes a Domain into the domain field of a proto.
 template <typename ProtoWithDomain>
 void FillDomainInProto(const Domain& domain, ProtoWithDomain* proto) {
@@ -301,6 +293,16 @@ void FillDomainInProto(int64_t value, ProtoWithDomain* proto) {
   FillDomainInProto(value, value, proto);
 }
 
+// Prevent fractional inputs from binding to the integer convenience overloads.
+// Real endpoints are explicit via
+// FillDomainInProto(Domain::FromRealIntervals(...)).
+template <typename T, typename ProtoWithDomain>
+  requires std::is_floating_point_v<T>
+void FillDomainInProto(T, ProtoWithDomain*) = delete;
+template <typename L, typename U, typename ProtoWithDomain>
+  requires(std::is_floating_point_v<L> || std::is_floating_point_v<U>)
+void FillDomainInProto(L, U, ProtoWithDomain*) = delete;
+
 // Reads a Domain from the domain field of a proto.
 template <typename ProtoWithDomain>
 Domain ReadDomainFromProto(const ProtoWithDomain& proto) {
@@ -318,6 +320,26 @@ Domain ReadDomainFromProto(const ProtoWithDomain& proto) {
     }
   }
   return Domain::FromFlatSpanOfIntervals(proto.domain());
+}
+
+// Returns true if a proto.domain() contains the given value.
+// The domain is expected to be encoded as a sorted disjoint interval list.
+template <typename ProtoWithDomain>
+bool DomainInProtoContains(const ProtoWithDomain& proto, int64_t value) {
+  if constexpr (requires { proto.has_real_domain(); }) {
+    if (proto.has_real_domain())
+      return ReadDomainFromProto(proto).Contains(value);
+  }
+  for (int i = 0; i < proto.domain_size(); i += 2) {
+    if (value >= proto.domain(i) && value <= proto.domain(i + 1)) return true;
+  }
+  return false;
+}
+
+template <typename ProtoWithDomain, typename Number>
+  requires std::is_floating_point_v<Number>
+bool DomainInProtoContains(const ProtoWithDomain& proto, Number value) {
+  return ReadDomainFromProto(proto).Contains(value);
 }
 
 // Returns the list of values in a given domain.
@@ -433,7 +455,8 @@ inline bool AffineExpressionContainsVar(const LinearExpressionProto& expr,
 //
 // Important: The domain must already be set, otherwise the offset will be lost.
 // We also do not do any duplicate detection, so the constraint might need
-// presolving afterwards.
+// presolving afterwards. On a real RHS the offset shift must be exactly
+// representable. Use the Safe variant to recover if it is not.
 void AddLinearExpressionToLinearConstraint(const LinearExpressionProto& expr,
                                            int64_t coefficient,
                                            LinearConstraintProto* linear);
@@ -449,7 +472,8 @@ void AddWeightedLiteralToLinearConstraint(int lit, int64_t coeff,
 void LiteralsToLinear(absl::Span<const int> literals, int64_t lb, int64_t ub,
                       LinearConstraintProto* linear);
 
-// Same method, but returns if the addition was possible without overflowing.
+// Returns false without changing the row when integer arithmetic overflows or
+// a shifted real RHS endpoint is not exactly representable.
 bool SafeAddLinearExpressionToLinearConstraint(
     const LinearExpressionProto& expr, int64_t coefficient,
     LinearConstraintProto* linear);
@@ -458,7 +482,9 @@ bool SafeAddLinearExpressionToLinearConstraint(
 bool IsAffineIntAbs(const ConstraintProto& ct);
 
 // Returns true iff a == b * b_scaling. Note that this relies on a hash-map and
-// does not care about the order of the terms.
+// does not care about the order of the terms. Inputs are assumed to have
+// equal arity when algebraic equality is possible (as for canonical
+// expressions).
 bool LinearExpressionProtosAreEqual(const LinearExpressionProto& a,
                                     const LinearExpressionProto& b,
                                     int64_t b_scaling = 1);

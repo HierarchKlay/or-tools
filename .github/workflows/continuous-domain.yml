@@ -1,10 +1,18 @@
 name: Continuous CP domain
 on:
   workflow_dispatch:
+    inputs:
+      test_scope:
+        description: C++ regression suites
+        type: choice
+        options: [sat, native]
+        default: sat
   pull_request:
     paths:
       - 'ortools/sat/**'
-      - 'ortools/util/sorted_interval_list*'
+      - 'ortools/util/**'
+      - 'ortools/java/com/google/ortools/sat/**'
+      - 'ortools/javatests/com/google/ortools/sat/**'
       - 'tools/continuous_presolve/**'
       - '.github/workflows/continuous-domain.yml'
 
@@ -35,4 +43,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y gcc-14 g++-14 cmake ninja-build ccache
       - name: Compile and check the reference and candidate
-        run: bash candidate/tools/continuous_presolve/check.sh original build-original build-candidate
+        env:
+          TEST_SCOPE: ${{ inputs.test_scope || 'sat' }}
+        run: bash candidate/tools/continuous_presolve/check.sh original build-original build-candidate "$TEST_SCOPE"

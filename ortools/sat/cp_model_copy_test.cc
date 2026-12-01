@@ -38,6 +38,179 @@ using ::google::protobuf::contrib::parse_proto::ParseTestProto;
 using ::testing::EqualsProto;
 using ::testing::IsEmpty;
 
+TEST(MixedCopyTest, FirstCopyPreservesForwardReferencesIdsAndMetadata) {
+  const CpModelProto input = ParseTestProto(R"pb(
+    name: "mixed"
+    variables {
+      name: "x"
+      real_domain { intervals: [ 0, 0.5, 2, 3 ] }
+    }
+    variables {
+      name: "b"
+      domain: [ 0, 1 ]
+    }
+    constraints {
+      name: "resource"
+      no_overlap { intervals: [ 2 ] }
+    }
+    constraints {
+      name: "half"
+      linear {
+        vars: [ 0 ]
+        coeffs: [ 2 ]
+        real_domain { intervals: [ 1, 1 ] }
+      }
+    }
+    constraints {
+      name: "i"
+      enforcement_literal: [ 1 ]
+      interval {
+        start {
+          vars: [ 0 ]
+          coeffs: [ 1 ]
+        }
+        size { offset: 1 }
+        end {
+          vars: [ 0 ]
+          coeffs: [ 1 ]
+          offset: 1
+        }
+      }
+    }
+    objective {
+      vars: [ 0 ]
+      coeffs: [ 9007199254740993 ]
+      real_domain { intervals: [ -1, 2.5, 4, 100 ] }
+      offset: 7
+      scaling_factor: -2
+    }
+    solution_hint {
+      vars: [ 1 ]
+      values: [ 1 ]
+      real_vars: [ 0 ]
+      real_values: [ 0.5 ]
+    }
+    assumptions: [ 1 ]
+    search_strategy {
+      exprs {
+        vars: [ 0 ]
+        coeffs: [ 1 ]
+      }
+    }
+  )pb");
+  Model model;
+  model.GetOrCreate<SatParameters>()->set_ignore_names(false);
+  CpModelProto copy;
+  ASSERT_EQ(CopyModel(input, false, &copy, &model), kOk);
+  EXPECT_THAT(copy, EqualsProto(input));
+  model.GetOrCreate<SatParameters>()->set_ignore_names(true);
+  ASSERT_EQ(CopyModel(input, false, &copy, &model), kOk);
+  EXPECT_EQ(copy.name(), "mixed");
+  for (const auto& var : copy.variables()) EXPECT_TRUE(var.name().empty());
+  for (const auto& ct : copy.constraints()) EXPECT_TRUE(ct.name().empty());
+}
+
+TEST(MixedCopyTest, AdvancedCopyNarrowsDomainsAndFiltersPairedTaskData) {
+  const CpModelProto input = ParseTestProto(R"pb(
+    variables { real_domain { intervals: [ 0, 1, 3, 4 ] } }
+    constraints {
+      cumulative {
+        capacity { offset: 5 }
+        intervals: [ 3, 4 ]
+        demands { offset: 2 }
+        demands { offset: 4 }
+      }
+    }
+    constraints {
+      no_overlap_2d {
+        x_intervals: [ 3, 4, 4 ]
+        y_intervals: [ 4, 3, 4 ]
+      }
+    }
+    constraints { no_overlap { intervals: [ 3, 4 ] } }
+    constraints {
+      interval {
+        start { offset: 0 }
+        size { offset: 1 }
+        end { offset: 1 }
+      }
+    }
+    constraints {
+      interval {
+        start { offset: 1 }
+        size { offset: 1 }
+        end { offset: 2 }
+      }
+    }
+    solution_hint {
+      real_vars: [ 0 ]
+      real_values: [ 0.75 ]
+    }
+    symmetry {}
+  )pb");
+  Model model;
+  CpModelProto out;
+  std::vector<int> mapping;
+  const Domain requested = Domain::FromRealIntervals({{0.5, 3.5}});
+  ASSERT_EQ(CopyModelAdvanced(
+                input, false, {requested}, [](int c) { return c != 3; },
+                &mapping, &out, &model),
+            kOk);
+  EXPECT_THAT(mapping, ::testing::ElementsAre(-1, -1, -1, -1, 3));
+  EXPECT_EQ(ReadDomainFromProto(out.variables(0)),
+            Domain::FromRealIntervals({{0.5, 1}, {3, 3.5}}));
+  EXPECT_THAT(out.constraints(0).cumulative(), EqualsProto(R"pb(
+                capacity { offset: 5 }
+                intervals: [ 3 ]
+                demands { offset: 4 }
+              )pb"));
+  EXPECT_THAT(out.constraints(1).no_overlap_2d(), EqualsProto(R"pb(
+                x_intervals: [ 3 ]
+                y_intervals: [ 3 ]
+              )pb"));
+  EXPECT_THAT(out.constraints(2).no_overlap(), EqualsProto("intervals: [3]"));
+  EXPECT_THAT(out.solution_hint(), EqualsProto(input.solution_hint()));
+  EXPECT_FALSE(out.has_symmetry());
+  ASSERT_EQ(
+      CopyModelAdvanced(input, false, {Domain::FromRealIntervals({{1.5, 2.5}})},
+                        nullptr, &mapping, &out, &model),
+      kUnsat);
+  EXPECT_TRUE(mapping.empty());
+}
+
+TEST(MixedCopyTest, InternalFieldsAndAdvancedTimeLimit) {
+  CpModelProto input = ParseTestProto(R"pb(
+    variables { real_domain { intervals: [ 0.25, 0.25 ] } }
+    variables { domain: [ 0, 1 ] }
+    objective {
+      vars: [ 1 ]
+      coeffs: [ 1 ]
+      integer_after_offset: 1
+      integer_before_offset: 2
+      integer_scaling_factor: 3
+    }
+    symmetry {}
+  )pb");
+  Model model;
+  CpModelProto out;
+  ASSERT_EQ(CopyModel(input, false, &out, &model), kOk);
+  EXPECT_THAT(out, EqualsProto(input));
+  ASSERT_EQ(CopyModel(input, true, &out, &model), kOk);
+  EXPECT_FALSE(out.has_symmetry());
+  EXPECT_THAT(out.objective(), EqualsProto("vars:[1] coeffs:[1]"));
+  SatParameters params;
+  params.set_max_time_in_seconds(0);
+  model.GetOrCreate<TimeLimit>()->ResetLimitFromParameters(params);
+  std::vector<int> mapping{123};
+  ASSERT_EQ(CopyModelAdvanced(
+                input, false,
+                {Domain::FromRealIntervals({{0.25, 0.25}}), Domain(0, 1)},
+                nullptr, &mapping, &out, &model),
+            kCopyTimeLimitReached);
+  EXPECT_TRUE(mapping.empty());
+  EXPECT_EQ(out.variables_size(), 0);
+}
+
 TEST(ModelCopyTest, IntervalsAddLinearConstraints) {
   const CpModelProto initial_model = ParseTestProto(R"pb(
     variables { domain: [ 0, 1 ] }

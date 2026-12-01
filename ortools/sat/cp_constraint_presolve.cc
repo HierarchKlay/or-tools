@@ -8552,6 +8552,9 @@ FeasibilityStatus CpConstraintPresolver::RunPropagatorsForConstraint(
 }
 
 FeasibilityStatus CpConstraintPresolver::PresolveOneConstraint(int c) {
+  if (context_->UsesDomainPropagation()) {
+    return context_->PropagateMixedConstraint(c);
+  }
   const ConstraintProto& ct = context_->Constraint(c);
 
   if (context_->CanonicalizeConstraint(c).unsat()) return kUnsat;

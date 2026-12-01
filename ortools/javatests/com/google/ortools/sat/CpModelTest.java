@@ -15,6 +15,7 @@ package com.google.ortools.sat;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.ortools.Loader;
 import com.google.ortools.sat.CpSolverStatus;
@@ -35,6 +36,40 @@ public final class CpModelTest {
   @BeforeEach
   public void setUp() {
     Loader.loadNativeLibraries();
+  }
+
+  @Test
+  public void testMixedLinearDomainsAndExactOffset() {
+    CpModel m = new CpModel();
+    RealVar x = m.newRealVarFromIntervals(new double[] {0.0, 0.75, 1.5, 2.0}, "x");
+    IntVar z = m.newIntVar(0, 1, "z");
+    long wide = (1L << 53) + 1;
+    Constraint row = m.addRealLinearConstraintInDomain(
+        new NumericVariable[] {x, z}, new long[] {1, wide}, -wide, 0.125, 1.25);
+    LinearConstraintProto linear = row.getBuilder().getLinear();
+    assertThat(linear.getCoeffs(1)).isEqualTo(wide);
+    assertThat(linear.getCoeffs(2)).isEqualTo(-wide);
+    assertThat(linear.getRealDomain().getIntervals(0)).isEqualTo(0.125);
+    assertThat(linear.getDomainCount()).isEqualTo(0);
+    assertThrows(IllegalArgumentException.class, () -> m.getIntVarFromProtoIndex(x.getIndex()));
+    CpModel clone = m.getClone();
+    assertThrows(IllegalArgumentException.class,
+        () -> clone.addRealLinearConstraint(new NumericVariable[] {x}, new long[] {1}, 0, 1));
+    assertThat(clone.getRealVarFromProtoIndex(x.getIndex()).getName()).isEqualTo("x");
+  }
+
+  @Test
+  public void testRealPresolveResponse() {
+    CpModel m = new CpModel();
+    RealVar x = m.newRealVar(0.0, 1.0, "fraction");
+    m.addRealLinearConstraint(new NumericVariable[] {x}, new long[] {2}, 1, 1);
+    assertThat(m.validate()).isEmpty();
+    CpSolver solver = new CpSolver();
+    solver.getParameters().setStopAfterPresolve(true).setFillTightenedDomainsInResponse(true);
+    assertThat(solver.solve(m)).isEqualTo(CpSolverStatus.UNKNOWN);
+    RealDomainProto domain = solver.response().getTightenedVariables(x.getIndex()).getRealDomain();
+    assertThat(domain.getIntervals(0)).isEqualTo(0.5);
+    assertThat(domain.getIntervals(1)).isEqualTo(0.5);
   }
 
   @Test

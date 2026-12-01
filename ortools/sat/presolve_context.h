@@ -391,10 +391,20 @@ class PresolveContext {
         time_limit_(model->GetOrCreate<TimeLimit>()),
         random_(model->GetOrCreate<ModelRandomGenerator>()),
         working_model_(cp_model),
+        use_domain_propagation_(HasContinuousDomain(*cp_model)),
         canonicalization_(cp_model->GetArena()),
         solution_crush_(solution_crush_proto),
         graph_(cp_model, &solution_crush_, time_limit_),
         canonical_checker_(&domains_, MakeCanonicalCheckerOptions()) {}
+
+  // The integer lattice rules must not run on a model containing real domains,
+  // including real activity domains on rows with only integer variables.
+  bool UsesDomainPropagation() const { return use_domain_propagation_; }
+  void UseDomainPropagationWithIdentityMapping() {
+    use_domain_propagation_ = true;
+  }
+  FeasibilityStatus PropagateMixedConstraint(int c);
+  FeasibilityStatus PropagateMixedObjectiveDomain();
 
   // Helpers to add new variables to the presolved model.
 
@@ -1407,6 +1417,8 @@ class PresolveContext {
 
   // The model we are modifying during presolve.
   CpModelProto* working_model_ = nullptr;
+
+  bool use_domain_propagation_;
 
   // Constraint-side lazy canonicalization state.
   ConstraintCanonicalizationState canonicalization_;

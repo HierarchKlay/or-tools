@@ -11177,6 +11177,226 @@ TEST(PresolveCpModelTest, ExpandTableAfterEarlierExpansionDemotesTableVar) {
   EXPECT_TRUE(SolutionIsFeasible(model_proto, response.solution()));
 }
 
+TEST(MixedCpModelPresolveTest, IntegerGlobalWakesAgainAfterMixedUpdates) {
+  CpModelProto proto = ParseTestProto(R"pb(
+    variables {
+      name: "real"
+      real_domain { intervals: [ 0, 1 ] }
+    }
+    variables {
+      name: "a"
+      domain: [ 0, 1 ]
+    }
+    variables {
+      name: "b"
+      domain: [ 0, 1 ]
+    }
+    variables {
+      name: "c"
+      domain: [ 0, 1 ]
+    }
+    constraints {
+      linear {
+        vars: [ 0, 1 ]
+        coeffs: [ 1, -1 ]
+        real_domain { intervals: [ 0, 0 ] }
+      }
+    }
+    constraints {
+      linear {
+        vars: [ 0, 2 ]
+        coeffs: [ 1, -1 ]
+        real_domain { intervals: [ 0, 0 ] }
+      }
+    }
+    constraints {
+      automaton {
+        exprs { vars: 1 coeffs: 1 }
+        final_states: 1
+        transition_tail: 0
+        transition_head: 1
+        transition_label: 1
+      }
+    }
+    constraints {
+      automaton {
+        exprs { vars: 2 coeffs: 1 }
+        exprs { vars: 3 coeffs: 1 }
+        final_states: 3
+        transition_tail: [ 0, 0, 1, 2 ]
+        transition_head: [ 1, 2, 3, 3 ]
+        transition_label: [ 0, 1, 0, 1 ]
+      }
+    }
+  )pb");
+  SatParameters params;
+  params.set_stop_after_presolve(true);
+  params.set_fill_tightened_domains_in_response(true);
+  params.set_max_presolve_iterations(6);
+  const auto result = SolveWithParameters(proto, params);
+  ASSERT_EQ(result.status(), CpSolverStatus::UNKNOWN) << result.solution_info();
+  ASSERT_EQ(result.tightened_variables_size(), 4);
+  EXPECT_EQ(ReadDomainFromProto(result.tightened_variables(3)), Domain(1));
+}
+
+TEST(MixedCpModelPresolveTest, PublicEntryPreservesSharedIntegerAndIndices) {
+  CpModelProto proto = ParseTestProto(R"pb(
+    variables {
+      name: "r"
+      real_domain { intervals: [ -1, 2 ] }
+    }
+    variables {
+      name: "letter"
+      domain: [ 0, 1 ]
+    }
+    constraints {
+      linear {
+        vars: [ 0, 1 ]
+        coeffs: [ 2, -1 ]
+        real_domain { intervals: [ 0, 0 ] }
+      }
+    }
+    constraints {
+      automaton {
+        exprs { vars: 1 coeffs: 1 }
+        starting_state: 0
+        final_states: 1
+        transition_tail: 0
+        transition_head: 1
+        transition_label: 1
+      }
+    }
+    floating_point_objective { vars: 0 coeffs: 0.5 }
+    solution_hint { real_vars: 0 real_values: 0.125 }
+  )pb");
+  const CpModelProto original = proto;
+  Model model;
+  CpModelProto mapping;
+  std::vector<int> indices;
+  PresolveContext context(&model, &proto, &mapping);
+  EXPECT_EQ(PresolveCpModel(&context, &indices), CpSolverStatus::UNKNOWN);
+  EXPECT_EQ(indices, (std::vector<int>{0, 1}));
+  ASSERT_EQ(mapping.variables_size(), 2);
+  EXPECT_THAT(mapping.variables(0), EqualsProto(proto.variables(0)));
+  EXPECT_EQ(ReadDomainFromProto(proto.variables(0)),
+            Domain::FromRealIntervals({{0.5, 0.5}}));
+  EXPECT_EQ(ReadDomainFromProto(proto.variables(1)), Domain(1));
+  *proto.mutable_variables() = original.variables();
+  EXPECT_THAT(proto, EqualsProto(original));
+}
+
+TEST(MixedCpModelPresolveTest,
+     SingleConstraintUsesLiveDomainsBeforeCanonicalization) {
+  CpModelProto proto = ParseTestProto(R"pb(
+    variables { real_domain { intervals: [ 0, 1 ] } }
+    constraints {
+      linear {
+        vars: 0
+        coeffs: 2
+        real_domain { intervals: [ 1, 1 ] }
+      }
+    }
+  )pb");
+  CpModelProto mapping;
+  Model model;
+  PresolveContext context(&model, &proto, &mapping);
+  ASSERT_EQ(context.InitializeNewDomains(), kOk);
+  EXPECT_FALSE(context.CanBeUsedAsLiteral(0));
+  EXPECT_FALSE(context.CanonicalizeConstraint(0).unsat());
+  CpConstraintPresolver one(&context);
+  ASSERT_EQ(one.PresolveOneConstraint(0), kOk);
+  EXPECT_EQ(context.DomainOf(0), Domain::FromRealIntervals({{0.5, 0.5}}));
+  LinearExpressionProto twice = ParseTestProto(R"pb(vars: 0 coeffs: 2)pb");
+  EXPECT_TRUE(context.DomainContains(twice, 1));
+  EXPECT_FALSE(context.DomainContains(twice, 0));
+}
+
+TEST(MixedCpModelPresolveTest, StopAfterPresolveHonorsParametersAndHintTypes) {
+  const CpModelProto proto = ParseTestProto(R"pb(
+    variables {
+      name: "r"
+      real_domain { intervals: [ 0, 1 ] }
+    }
+    constraints {
+      linear {
+        vars: 0
+        coeffs: 2
+        real_domain { intervals: [ 1, 1 ] }
+      }
+    }
+    solution_hint { real_vars: 0 real_values: 0.25 }
+  )pb");
+  SatParameters params;
+  params.set_stop_after_presolve(true);
+  params.set_fill_tightened_domains_in_response(true);
+  auto response = SolveWithParameters(proto, params);
+  ASSERT_EQ(response.status(), CpSolverStatus::UNKNOWN)
+      << response.solution_info();
+  ASSERT_EQ(response.tightened_variables_size(), 1);
+  EXPECT_EQ(ReadDomainFromProto(response.tightened_variables(0)),
+            Domain::FromRealIntervals({{0.5, 0.5}}));
+  params.set_cp_model_presolve(false);
+  response = SolveWithParameters(proto, params);
+  ASSERT_EQ(response.status(), CpSolverStatus::UNKNOWN);
+  ASSERT_EQ(response.tightened_variables_size(), 1);
+  EXPECT_THAT(response.tightened_variables(0), EqualsProto(proto.variables(0)));
+  params.set_cp_model_presolve(true);
+  params.set_fix_variables_to_their_hinted_value(true);
+  EXPECT_EQ(SolveWithParameters(proto, params).status(),
+            CpSolverStatus::INFEASIBLE);
+  params.set_stop_after_presolve(false);
+  EXPECT_EQ(SolveWithParameters(proto, params).status(),
+            CpSolverStatus::MODEL_INVALID);
+}
+
+TEST(MixedCpModelPresolveTest, ObjectiveDomainAloneSelectsContinuousPresolve) {
+  CpModelProto proto = ParseTestProto(R"pb(
+    variables { domain: [ 0, 4 ] }
+    objective {
+      vars: 0
+      coeffs: 1
+      offset: 10
+      scaling_factor: -2
+      real_domain { intervals: [ 1.5, 2.5 ] }
+    }
+  )pb");
+  SatParameters params;
+  EXPECT_EQ(SolveWithParameters(proto, params).status(),
+            CpSolverStatus::MODEL_INVALID);
+  params.set_stop_after_presolve(true);
+  params.set_fill_tightened_domains_in_response(true);
+  const auto response = SolveWithParameters(proto, params);
+  ASSERT_EQ(response.status(), CpSolverStatus::UNKNOWN)
+      << response.solution_info();
+  ASSERT_EQ(response.tightened_variables_size(), 1);
+  EXPECT_EQ(ReadDomainFromProto(response.tightened_variables(0)), Domain(2));
+  proto.mutable_objective()->mutable_real_domain()->clear_intervals();
+  EXPECT_EQ(SolveWithParameters(proto, params).status(),
+            CpSolverStatus::INFEASIBLE);
+}
+
+TEST(MixedCpModelPresolveTest,
+     RealRowOverOnlyIntegerColumnsPreventsLatticeCopy) {
+  const CpModelProto proto = ParseTestProto(R"pb(
+    variables { domain: [ 0, 4 ] }
+    constraints {
+      linear {
+        vars: 0
+        coeffs: 1
+        real_domain { intervals: [ 1.5, 2.5 ] }
+      }
+    }
+  )pb");
+  SatParameters params;
+  params.set_stop_after_presolve(true);
+  params.set_fill_tightened_domains_in_response(true);
+  const auto response = SolveWithParameters(proto, params);
+  ASSERT_EQ(response.status(), CpSolverStatus::UNKNOWN)
+      << response.solution_info();
+  ASSERT_EQ(response.tightened_variables_size(), 1);
+  EXPECT_EQ(ReadDomainFromProto(response.tightened_variables(0)), Domain(2));
+}
+
 }  // namespace
 }  // namespace sat
 }  // namespace operations_research

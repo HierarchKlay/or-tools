@@ -1588,6 +1588,57 @@ TEST(PresolveContextTest, IntersectionOfAffineExprsIsNotEmpty_easy) {
   EXPECT_TRUE(context.IntersectionOfAffineExprsIsNotEmpty(expr1, expr2));
 }
 
+TEST(PresolveContextTest, ExactAffineIntersectionWithRealDomains) {
+  Model model;
+  CpModelProto working_model = ParseTestProto(R"pb(
+    variables {
+      real_domain { intervals: [ 9007199254740992, 9007199254740992 ] }
+    }
+    variables {
+      real_domain { intervals: [ 9007199254740992, 9007199254740992 ] }
+    }
+    variables { domain: [ 9007199254740993, 9007199254740997 ] }
+    variables { real_domain { intervals: [ -inf, -2, 0.25, 0.75, 2, inf ] } }
+    variables { real_domain { intervals: [ 0.25, 0.75 ] } }
+    variables { domain: [ -100, 100 ] }
+  )pb");
+  PresolveContext context(&model, &working_model, nullptr);
+  ASSERT_EQ(context.InitializeNewDomains(), kOk);
+  const auto expr = [](int var, int64_t coefficient = 1, int64_t offset = 0) {
+    LinearExpressionProto result;
+    if (var >= 0) {
+      result.add_vars(var);
+      result.add_coeffs(coefficient);
+    }
+    result.set_offset(offset);
+    return result;
+  };
+  const auto check = [&](bool expected, const LinearExpressionProto& a,
+                         const LinearExpressionProto& b) {
+    SCOPED_TRACE(a.ShortDebugString() + " == " + b.ShortDebugString());
+    EXPECT_EQ(context.IntersectionOfAffineExprsIsNotEmpty(a, b), expected);
+    EXPECT_EQ(context.IntersectionOfAffineExprsIsNotEmpty(b, a), expected);
+  };
+  // Distinct integer activities that round to the same double.
+  check(false, expr(0, 1, 1), expr(1));
+  check(false, expr(0), expr(2));
+  check(true, expr(0, -1, -1), expr(2, -1));
+  check(false, expr(4), expr(5, -2));
+  check(true, expr(4, 4), expr(5, -2));
+  // Unbounded components, sign reversal, constants, and roots between doubles.
+  check(true, expr(3, -1), expr(4, -1));
+  check(false, expr(3, -1), expr(-1, 0, 1));
+  check(true, expr(3, 0, 7), expr(-1, 0, 7));
+  check(false, expr(3, 0, 7), expr(4, 0, 8));
+  check(true, expr(4, 3), expr(-1, 0, 1));
+  // Correlated occurrences must use the same variable value.
+  check(false, expr(3), expr(3, 1, 1));
+  check(true, expr(3, 3), expr(3, 0, 1));
+  check(false, expr(3, kint64max, kint64max),
+        expr(3, kint64min, kint64min));  // Only x = -1.
+  check(true, expr(3, kint64max), expr(3, kint64min, kint64max));
+}
+
 TEST(PresolveContextTest, IntersectionOfAffineExprsIsNotEmpty_shifted) {
   Model model;
   CpModelProto working_model = ParseTestProto(R"pb(

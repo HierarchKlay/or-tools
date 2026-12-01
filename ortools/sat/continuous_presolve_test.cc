@@ -102,6 +102,99 @@ void ExpectRowsRetained(const CpModelProto& before, const CpModelProto& after) {
   }
 }
 
+TEST(ContinuousPresolveTest, ProjectsUnscaledObjectiveActivityAndRetainsHoles) {
+  CpModelProto input;
+  const int x = AddReal(&input, {0, 10});
+  const int z = AddInteger(&input, 1, 1);
+  const int y = AddReal(&input, {0, 10});
+  SetRealBounds(AddLinear(&input, {{x, 1}, {y, -1}}), 0, 0);
+  auto* obj = input.mutable_objective();
+  obj->add_vars(x);
+  obj->add_coeffs(2);
+  obj->add_vars(z);
+  obj->add_coeffs(1);
+  for (double endpoint : {2.0, 2.0, 6.0, 6.0}) {
+    obj->mutable_real_domain()->add_intervals(endpoint);
+  }
+  obj->set_scaling_factor(-3);
+  obj->set_offset(100);
+  const auto result = PresolveContinuousCpModel(input);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_FALSE(result->infeasible);
+  EXPECT_EQ(RealBounds(result->model, x),
+            (std::vector<double>{0.5, 0.5, 2.5, 2.5}));
+  EXPECT_EQ(RealBounds(result->model, y), (std::vector<double>{0.5, 2.5}));
+  ExpectRowsRetained(input, result->model);
+  EXPECT_EQ(result->model.objective().SerializeAsString(),
+            obj->SerializeAsString());
+}
+
+TEST(ContinuousPresolveTest, RevisitsObjectiveAfterRowContractsAVariable) {
+  CpModelProto input;
+  const int x = AddReal(&input, {0, 1});
+  const int y = AddReal(&input, {0, 1});
+  SetRealBounds(AddLinear(&input, {{y, 1}}), 0.5, 0.5);
+  auto* obj = input.mutable_objective();
+  for (const int v : {x, y}) {
+    obj->add_vars(v);
+    obj->add_coeffs(1);
+  }
+  obj->mutable_real_domain()->add_intervals(1.25);
+  obj->mutable_real_domain()->add_intervals(1.25);
+  const auto result = PresolveContinuousCpModel(input);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_FALSE(result->infeasible);
+  EXPECT_EQ(RealBounds(result->model, x), (std::vector<double>{0.75, 0.75}));
+}
+
+TEST(ContinuousPresolveTest, RealObjectiveDomainAloneRoutesAnIntegerVariable) {
+  CpModelProto input;
+  const int x = AddInteger(&input, 0, 9);
+  auto* obj = input.mutable_objective();
+  obj->add_vars(x);
+  obj->add_coeffs(1);
+  obj->mutable_real_domain()->add_intervals(0.5);
+  obj->mutable_real_domain()->add_intervals(2.5);
+  EXPECT_TRUE(ValidateCpModel(input).empty());
+  EXPECT_TRUE(ValidateMixedCpModel(input).empty());
+  const auto result = PresolveContinuousCpModel(input);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_FALSE(result->infeasible);
+  const auto& reduced = result->model.variables(x).domain();
+  ASSERT_EQ(reduced.size(), 2);
+  EXPECT_EQ(reduced[0], 1);
+  EXPECT_EQ(reduced[1], 2);
+  obj->add_domain(1);
+  obj->add_domain(2);
+  EXPECT_FALSE(ValidateMixedCpModel(input).empty());
+  obj->clear_domain();
+  obj->set_integer_before_offset(1);
+  EXPECT_FALSE(ValidateMixedCpModel(input).empty());
+  obj->clear_integer_before_offset();
+  obj->mutable_real_domain()->add_intervals(3.0);
+  EXPECT_FALSE(ValidateMixedCpModel(input).empty());
+}
+
+TEST(ContinuousPresolveTest, EmptyObjectiveDomainDiffersFromAbsentDomain) {
+  CpModelProto input;
+  auto* obj = input.mutable_objective();
+  obj->set_offset(4);
+  obj->mutable_real_domain();
+  EXPECT_TRUE(ValidateMixedCpModel(input).empty());
+  const auto impossible = PresolveContinuousCpModel(input);
+  ASSERT_TRUE(impossible.ok()) << impossible.status();
+  EXPECT_TRUE(impossible->infeasible);
+  obj->clear_real_domain();
+  const auto unrestricted = PresolveContinuousCpModel(input);
+  ASSERT_TRUE(unrestricted.ok()) << unrestricted.status();
+  EXPECT_FALSE(unrestricted->infeasible);
+  obj->mutable_real_domain()->add_intervals(4);
+  obj->mutable_real_domain()->add_intervals(4);
+  const auto shifted = PresolveContinuousCpModel(input);
+  ASSERT_TRUE(shifted.ok()) << shifted.status();
+  EXPECT_TRUE(shifted->infeasible);
+}
+
 TEST(ContinuousPresolveTest, SameEqualityDistinguishesRealAndInteger) {
   CpModelProto input;
   int x = AddReal(&input, {0, 1});
@@ -248,7 +341,7 @@ TEST(ContinuousPresolveTest, FailsClosedAtIntegerAndLiteralBoundaries) {
   CpModelProto model;
   const int x = AddReal(&model, {0, 1});
   SetRealBounds(AddLinear(&model, {{x, 1}}), 0, 1);
-  EXPECT_FALSE(ValidateCpModel(model).empty());
+  EXPECT_TRUE(ValidateCpModel(model).empty());
   model.add_constraints()->mutable_bool_or()->add_literals(x);
   EXPECT_FALSE(PresolveContinuousCpModel(model).ok());
 }
@@ -305,7 +398,7 @@ TEST(ContinuousPresolveTest, ChecksRealRowsAndExpressionsBeforePropagation) {
   CpModelProto integer_input;
   const int z = AddInteger(&integer_input, 0, 1);
   SetRealBounds(AddLinear(&integer_input, {{z, 1}}), 0.5, 1.0);
-  EXPECT_FALSE(ValidateCpModel(integer_input).empty());
+  EXPECT_TRUE(ValidateCpModel(integer_input).empty());
   const auto result = PresolveContinuousCpModel(integer_input);
   ASSERT_TRUE(result.ok()) << result.status();
   ASSERT_FALSE(result->infeasible);

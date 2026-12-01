@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -41,6 +42,7 @@
 #include "ortools/sat/primary_variables.h"
 #include "ortools/sat/sat_parameters.pb.h"
 #include "ortools/sat/util.h"
+#include "ortools/util/full_precision_inequalities.h"
 #include "ortools/util/saturated_arithmetic.h"
 #include "ortools/util/sorted_interval_list.h"
 
@@ -978,6 +980,9 @@ std::string ValidateReservoirConstraint(const CpModelProto& model,
 
 std::string ValidateObjective(const CpModelProto& model,
                               const CpObjectiveProto& obj) {
+  if (obj.has_real_domain()) {
+    return "Real objective domains require continuous presolve.";
+  }
   if (!DomainInProtoIsValid(obj)) {
     return absl::StrCat("The objective has an invalid domain() format: ",
                         ProtobufShortDebugString(obj));
@@ -1017,6 +1022,23 @@ std::string ValidateObjective(const CpModelProto& model,
   return "";
 }
 
+std::string ValidateFloatingPointCoefficients(double max_valid_magnitude,
+                                              const FloatObjectiveProto& obj) {
+  for (const double coeff : obj.coeffs()) {
+    if (!std::isfinite(coeff)) {
+      return absl::StrCat("Coefficients must be finite in objective: ",
+                          ProtobufShortDebugString(obj));
+    }
+    if (std::abs(coeff) > max_valid_magnitude) {
+      return absl::StrCat(
+          "Coefficients larger than params.mip_max_valid_magnitude() [value = ",
+          max_valid_magnitude,
+          "] in objective: ", ProtobufShortDebugString(obj));
+    }
+  }
+  return "";
+}
+
 std::string ValidateFloatingPointObjective(double max_valid_magnitude,
                                            const CpModelProto& model,
                                            const FloatObjectiveProto& obj) {
@@ -1030,18 +1052,8 @@ std::string ValidateFloatingPointObjective(double max_valid_magnitude,
                           " in objective: ", ProtobufShortDebugString(obj));
     }
   }
-  for (const double coeff : obj.coeffs()) {
-    if (!std::isfinite(coeff)) {
-      return absl::StrCat("Coefficients must be finite in objective: ",
-                          ProtobufShortDebugString(obj));
-    }
-    if (std::abs(coeff) > max_valid_magnitude) {
-      return absl::StrCat(
-          "Coefficients larger than params.mip_max_valid_magnitude() [value = ",
-          max_valid_magnitude,
-          "] in objective: ", ProtobufShortDebugString(obj));
-    }
-  }
+  RETURN_IF_NOT_EMPTY(
+      ValidateFloatingPointCoefficients(max_valid_magnitude, obj));
   if (!std::isfinite(obj.offset())) {
     return absl::StrCat("Offset must be finite in objective: ",
                         ProtobufShortDebugString(obj));
@@ -1141,6 +1153,9 @@ std::string ValidateSearchStrategies(const CpModelProto& model) {
 std::string ValidateSolutionHint(const CpModelProto& model) {
   if (!model.has_solution_hint()) return "";
   const auto& hint = model.solution_hint();
+  if (!hint.real_vars().empty() || !hint.real_values().empty()) {
+    return "Real solution hints require continuous presolve.";
+  }
   if (hint.vars().size() != hint.values().size()) {
     return "Invalid solution hint: vars and values do not have the same size.";
   }
@@ -1253,7 +1268,10 @@ bool PossibleIntegerOverflow(const CpModelProto& model,
   return false;
 }
 
-std::string ValidateCpModel(const CpModelProto& model, bool after_presolve) {
+namespace {
+
+std::string ValidateIntegerCpModel(const CpModelProto& model,
+                                   bool after_presolve) {
   int64_t int128_overflow = 0;
   for (int v = 0; v < model.variables_size(); ++v) {
     RETURN_IF_NOT_EMPTY(ValidateIntegerVariable(model, v));
@@ -1439,9 +1457,9 @@ std::string ValidateCpModel(const CpModelProto& model, bool after_presolve) {
   return "";
 }
 
-std::string ValidateInputCpModel(const SatParameters& params,
-                                 const CpModelProto& model) {
-  RETURN_IF_NOT_EMPTY(ValidateCpModel(model));
+std::string ValidateIntegerInputCpModel(const SatParameters& params,
+                                        const CpModelProto& model) {
+  RETURN_IF_NOT_EMPTY(ValidateIntegerCpModel(model, /*after_presolve=*/false));
   if (model.has_floating_point_objective()) {
     RETURN_IF_NOT_EMPTY(
         ValidateFloatingPointObjective(params.mip_max_valid_magnitude(), model,
@@ -1450,104 +1468,312 @@ std::string ValidateInputCpModel(const SatParameters& params,
   return "";
 }
 
-std::string ValidateMixedCpModel(const CpModelProto& model) {
-  const bool has_real_input =
-      absl::c_any_of(
-          model.variables(),
-          [](const IntegerVariableProto& v) { return v.has_real_domain(); }) ||
-      absl::c_any_of(model.constraints(), [](const ConstraintProto& ct) {
-        return ct.has_linear() && ct.linear().has_real_domain();
-      });
-  if (!has_real_input) return ValidateInputCpModel(SatParameters(), model);
-  if (model.has_objective() || model.has_floating_point_objective() ||
-      model.has_solution_hint() || !model.search_strategy().empty() ||
-      model.has_symmetry()) {
-    return "Continuous presolve currently supports satisfaction models without "
-           "objectives, solution hints, search strategies, or symmetry data.";
+bool ReferencesRealVariable(const CpModelProto& model, int ref) {
+  return VariableReferenceIsValid(model, ref) &&
+         model.variables(PositiveRef(ref)).has_real_domain();
+}
+
+template <typename Indices>
+bool UsesRealVariable(const CpModelProto& model, const Indices& refs) {
+  return absl::c_any_of(
+      refs, [&](int ref) { return ReferencesRealVariable(model, ref); });
+}
+
+// Exact even when an integer coefficient or offset does not fit in binary64.
+// Called only for a structurally valid affine expression and validated domains.
+bool AffineMinimumIsNegative(const CpModelProto& model,
+                             const LinearExpressionProto& expr) {
+  TightSum minimum;
+  minimum.Add(expr.offset());
+  for (int i = 0; i < expr.vars_size(); ++i) {
+    const int64_t coefficient = expr.coeffs(i);
+    if (coefficient == 0) continue;
+    const auto& var = model.variables(expr.vars(i));
+    if (var.has_real_domain()) {
+      const auto& bounds = var.real_domain().intervals();
+      const double x =
+          coefficient > 0 ? bounds.Get(0) : bounds.Get(bounds.size() - 1);
+      if (!std::isfinite(x)) return true;
+      minimum.AddProd(coefficient, x);
+    } else {
+      minimum.AddProd(coefficient,
+                      var.domain(coefficient > 0 ? 0 : var.domain_size() - 1));
+    }
+  }
+  return minimum < 0;
+}
+
+// The ordinary validator checks row arity, schema variants, interval IDs,
+// literals, and graph structure on the shadow. Strip only expressions whose
+// activity has real semantics and for which the integer overflow rules do not
+// apply. Never run presolve or search on this shadow.
+std::string ValidateMixedConstraint(const CpModelProto& model,
+                                    const ConstraintProto& ct,
+                                    ConstraintProto* shadow) {
+  const IndexReferences refs = GetReferencesUsedByConstraint(ct);
+  for (const int var : refs.variables) {
+    if (!VariableReferenceIsValid(model, var))
+      return "Invalid variable reference.";
+  }
+  if (UsesRealVariable(model, refs.literals) ||
+      UsesRealVariable(model, ct.enforcement_literal())) {
+    return "Real variables cannot be Boolean literals.";
+  }
+  const bool mixed = UsesRealVariable(model, refs.variables);
+  if (ct.has_linear()) {
+    if (!mixed && !ct.linear().has_real_domain()) return "";
+    const auto& row = ct.linear();
+    if (!row.has_real_domain() || !row.domain().empty() ||
+        !RealDomainIsValid(row.real_domain()) ||
+        !MixedTermsAreValid(row, model.variables_size())) {
+      return "Mixed linear rows require valid terms and an explicit real RHS.";
+    }
+    shadow->clear_constraint();
+    return "";
+  }
+  if (mixed && (ct.has_int_div() || ct.has_int_mod() || ct.has_automaton() ||
+                ct.has_inverse() || ct.has_dummy_constraint())) {
+    return "This constraint requires integer variables.";
+  }
+  if (ct.has_element()) {
+    const auto& arg = ct.element();
+    const bool legacy =
+        !arg.vars().empty() || arg.index() != 0 || arg.target() != 0;
+    if ((legacy && ReferencesRealVariable(model, arg.index())) ||
+        UsesRealVariable(model, arg.linear_index().vars())) {
+      return "Element index expressions require integer variables.";
+    }
+  }
+  if (mixed && ct.has_lin_max() &&
+      (!ct.lin_max().has_target() || ct.lin_max().exprs().empty())) {
+    return "A mixed lin_max requires a target and at least one argument.";
   }
 
-  // Keep every index (including interval references) stable in this temporary
-  // copy. The standard validator can then check the entire integer submodel.
-  // The copy is used only for validation and never for propagation.
+  if (!mixed && !ct.has_routes()) return "";
+  std::string error;
+  ApplyToAllLinearExpressions(
+      [&](LinearExpressionProto* expr) {
+        if (!error.empty()) return;
+        if (!MixedTermsAreValid(*expr, model.variables_size())) {
+          error =
+              "Invalid affine expression indices or number of coefficients.";
+          return;
+        }
+        // All operands of a mixed maximum or product participate in real
+        // arithmetic, including an all-integer subexpression whose intermediate
+        // result would exceed legacy int64 bounds.
+        if (mixed &&
+            (ct.has_lin_max() || ct.has_int_prod() || ct.has_all_diff())) {
+          expr->Clear();
+          return;
+        }
+        if (!UsesRealVariable(model, expr->vars())) return;
+        // These comparisons refer to the shadow's expression objects and
+        // preserve presence, indices of intervals and the number of operands.
+        if (ct.has_cumulative()) {
+          if (expr->vars_size() > 1) {
+            error =
+                "Cumulative demands and capacity must be affine or constant.";
+            return;
+          }
+          if (expr != &shadow->cumulative().capacity() &&
+              AffineMinimumIsNegative(model, *expr)) {
+            error = "Cumulative demand cannot take negative values.";
+            return;
+          }
+        } else if (ct.has_interval()) {
+          if (expr->vars_size() > 1) {
+            error = "Interval start, size and end must be affine or constant.";
+            return;
+          }
+          if (expr == &shadow->interval().size() &&
+              ct.enforcement_literal().empty() &&
+              AffineMinimumIsNegative(model, *expr)) {
+            error =
+                "The size of a mandatory interval cannot take negative values.";
+            return;
+          }
+        }
+        expr->Clear();
+      },
+      shadow);
+  return error;
+}
+
+std::string ValidateMixedHint(const CpModelProto& model) {
+  const auto& hint = model.solution_hint();
+  if (hint.real_vars_size() != hint.real_values_size()) {
+    return "Real hint variables and values have different sizes.";
+  }
+  absl::flat_hash_set<int> real_ids;
+  for (int i = 0; i < hint.real_vars_size(); ++i) {
+    const int v = hint.real_vars(i);
+    if (!VariableIndexIsValid(model, v) ||
+        !model.variables(v).has_real_domain() ||
+        !std::isfinite(hint.real_values(i)) || !real_ids.insert(v).second) {
+      return "Invalid or duplicate real hint variable, or non-finite hint.";
+    }
+  }
+  if (UsesRealVariable(model, hint.vars())) {
+    return "Use real_vars and real_values for a real variable hint.";
+  }
+  return "";
+}
+
+std::string ValidateMixedObjective(const CpModelProto& model,
+                                   double max_valid_magnitude,
+                                   CpModelProto* shadow) {
+  if (model.has_objective() && model.has_floating_point_objective()) {
+    return "A model cannot specify both objective types.";
+  }
+  const auto& obj = model.objective();
+  if (obj.has_real_domain() || UsesRealVariable(model, obj.vars())) {
+    if (obj.has_real_domain() && !RealDomainIsValid(obj.real_domain())) {
+      return "Invalid real objective domain.";
+    }
+    if (!MixedTermsAreValid(obj, model.variables_size()) ||
+        !std::isfinite(obj.offset()) || !std::isfinite(obj.scaling_factor()) ||
+        !obj.domain().empty() || obj.integer_before_offset() != 0 ||
+        obj.integer_after_offset() != 0 || obj.integer_scaling_factor() != 0) {
+      return "Invalid mixed objective or integer objective-domain metadata.";
+    }
+    shadow->clear_objective();
+  }
+  if (model.has_floating_point_objective()) {
+    const auto& obj = model.floating_point_objective();
+    if (!MixedTermsAreValid(obj, model.variables_size()) ||
+        !std::isfinite(obj.offset()) || !obj.domain_mins().empty() ||
+        !obj.domain_maxs().empty()) {
+      return "Invalid floating objective terms, offset, or internal scaling "
+             "metadata.";
+    }
+    RETURN_IF_NOT_EMPTY(
+        ValidateFloatingPointCoefficients(max_valid_magnitude, obj));
+    shadow->clear_floating_point_objective();
+  }
+  return "";
+}
+
+std::string ValidateMixedSymmetry(const CpModelProto& model) {
+  const auto valid_indices = [&](const auto& indices) {
+    absl::flat_hash_set<int> seen;
+    for (const int var : indices) {
+      if (!VariableIndexIsValid(model, var) || !seen.insert(var).second)
+        return false;
+    }
+    return true;
+  };
+  for (const auto& perm : model.symmetry().permutations()) {
+    if (!valid_indices(perm.support()))
+      return "Invalid symmetry permutation support.";
+    int offset = 0;
+    for (const int n : perm.cycle_sizes()) {
+      if (n <= 0 || n > perm.support_size() - offset)
+        return "Invalid symmetry cycle sizes.";
+      const bool real = model.variables(perm.support(offset)).has_real_domain();
+      for (int i = 1; i < n; ++i) {
+        if (real !=
+            model.variables(perm.support(offset + i)).has_real_domain()) {
+          return "A symmetry cycle must preserve variable types.";
+        }
+      }
+      offset += n;
+    }
+    if (offset != perm.support_size()) return "Invalid symmetry cycle sizes.";
+  }
+  for (const auto& mat : model.symmetry().orbitopes()) {
+    if (mat.num_rows() < 0 || mat.num_cols() < 0 ||
+        int64_t{mat.num_rows()} * mat.num_cols() != mat.entries_size() ||
+        !valid_indices(mat.entries())) {
+      return "Invalid symmetry orbitope.";
+    }
+    for (int i = 0; i < mat.entries_size(); ++i) {
+      if (i % mat.num_cols() != 0 &&
+          model.variables(mat.entries(i)).has_real_domain() !=
+              model.variables(mat.entries(i - 1)).has_real_domain()) {
+        return "Column permutations of an orbitope must preserve variable "
+               "types.";
+      }
+    }
+  }
+  return "";
+}
+
+std::string ValidateMixedModel(const CpModelProto& model, bool after_presolve,
+                               double max_valid_magnitude) {
   CpModelProto integer_part = model;
   for (int v = 0; v < model.variables_size(); ++v) {
     const auto& var = model.variables(v);
-    if (!var.has_real_domain()) continue;
+    if (!var.has_real_domain()) {
+      RETURN_IF_NOT_EMPTY(ValidateIntegerVariable(model, v));
+      continue;
+    }
     if (!var.domain().empty() || var.real_domain().intervals().empty() ||
         !RealDomainIsValid(var.real_domain())) {
       return absl::StrCat(
-          "Invalid real domain or conflicting integer domain "
-          "on variable #",
-          v);
+          "Invalid real domain or conflicting integer domain on variable #", v);
     }
     FillDomainInProto(int64_t{0}, integer_part.mutable_variables(v));
   }
 
-  // Test validity before indexing, including for INT32_MIN literal references.
-  const auto is_real_ref = [&model](int ref) {
-    return VariableReferenceIsValid(model, ref) &&
-           model.variables(PositiveRef(ref)).has_real_domain();
-  };
-  if (absl::c_any_of(model.assumptions(), is_real_ref)) {
+  if (UsesRealVariable(model, model.assumptions())) {
     return "A real variable cannot be an assumption literal.";
   }
   for (int c = 0; c < model.constraints_size(); ++c) {
-    const ConstraintProto& ct = model.constraints(c);
-    const IndexReferences refs = GetReferencesUsedByConstraint(ct);
-    if (absl::c_any_of(refs.literals, is_real_ref) ||
-        absl::c_any_of(ct.enforcement_literal(), is_real_ref)) {
-      return absl::StrCat("A real variable cannot be a literal in constraint #",
-                          c);
-    }
-    // Routes' auxiliary dimension expressions are intentionally excluded from
-    // GetReferencesUsedByConstraint().
-    if (ct.has_routes()) {
-      for (const auto& dim : ct.routes().dimensions()) {
-        for (const auto& expr : dim.exprs()) {
-          if (absl::c_any_of(expr.vars(), is_real_ref)) {
-            return absl::StrCat("Real route dimensions are unsupported in #",
-                                c);
-          }
-        }
-      }
-    }
-    if (!absl::c_any_of(refs.variables, is_real_ref) &&
-        !(ct.has_linear() && ct.linear().has_real_domain())) {
-      continue;
-    }
-    if (ct.has_linear()) {
-      const auto& row = ct.linear();
-      if (!row.has_real_domain() || !row.domain().empty() ||
-          !RealDomainIsValid(row.real_domain()) ||
-          !MixedTermsAreValid(row, model.variables_size())) {
-        return absl::StrCat("Mixed linear constraint #", c,
-                            " requires valid terms and an explicit real RHS "
-                            "domain in place of the integer domain.");
-      }
-    } else if (ct.has_lin_max()) {
-      const auto& arg = ct.lin_max();
-      if (!arg.has_target() || arg.exprs().empty() ||
-          !MixedTermsAreValid(arg.target(), model.variables_size())) {
-        return absl::StrCat(
-            "Invalid target or empty expression list in mixed "
-            "lin_max constraint #",
-            c);
-      }
-      for (const auto& expr : arg.exprs()) {
-        if (!MixedTermsAreValid(expr, model.variables_size())) {
-          return absl::StrCat("Invalid expression in mixed lin_max #", c);
-        }
-      }
-    } else {
-      return absl::StrCat(
-          "Continuous presolve supports real variables only "
-          "in linear and lin_max constraints (constraint #",
-          c, ").");
-    }
-    // Leave enforcement literals in place for ordinary index/Boolean checks.
-    integer_part.mutable_constraints(c)->clear_constraint();
+    const std::string error = ValidateMixedConstraint(
+        model, model.constraints(c), integer_part.mutable_constraints(c));
+    if (!error.empty()) return absl::StrCat("Constraint #", c, ": ", error);
   }
-  return ValidateCpModel(integer_part);
+  if (model.has_solution_hint()) {
+    RETURN_IF_NOT_EMPTY(ValidateMixedHint(model));
+    integer_part.mutable_solution_hint()->clear_real_vars();
+    integer_part.mutable_solution_hint()->clear_real_values();
+  }
+  RETURN_IF_NOT_EMPTY(
+      ValidateMixedObjective(model, max_valid_magnitude, &integer_part));
+  RETURN_IF_NOT_EMPTY(ValidateMixedSymmetry(model));
+  for (auto& strategy : *integer_part.mutable_search_strategy()) {
+    for (auto& expr : *strategy.mutable_exprs()) {
+      if (!UsesRealVariable(model, expr.vars())) continue;
+      if (expr.vars_size() > 1 ||
+          !MixedTermsAreValid(expr, model.variables_size())) {
+        return "Invalid real decision strategy expression.";
+      }
+      // Preserve its shape (including the distinction between vars vs. exprs
+      // lists). Only the validation copy substitutes a constant.
+      expr.Clear();
+    }
+  }
+  return ValidateIntegerCpModel(integer_part, after_presolve);
+}
+
+}  // namespace
+
+std::string ValidateCpModel(const CpModelProto& model, bool after_presolve) {
+  // All continuous wire fields are rejected by the integer checker. Existing
+  // valid integer models therefore need only one pass, even after presolve.
+  const std::string error = ValidateIntegerCpModel(model, after_presolve);
+  if (error.empty() || !HasContinuousDomain(model)) return error;
+  return ValidateMixedModel(model, after_presolve,
+                            std::numeric_limits<double>::infinity());
+}
+
+std::string ValidateInputCpModel(const SatParameters& params,
+                                 const CpModelProto& model) {
+  const std::string error = ValidateIntegerInputCpModel(params, model);
+  if (error.empty() || !params.stop_after_presolve() ||
+      !HasContinuousDomain(model)) {
+    return error;
+  }
+  return ValidateMixedModel(model, /*after_presolve=*/false,
+                            params.mip_max_valid_magnitude());
+}
+
+std::string ValidateMixedCpModel(const CpModelProto& model) {
+  if (!HasContinuousDomain(model))
+    return ValidateIntegerInputCpModel(SatParameters(), model);
+  return ValidateMixedModel(model, /*after_presolve=*/false,
+                            std::numeric_limits<double>::infinity());
 }
 
 #undef RETURN_IF_NOT_EMPTY
@@ -2234,6 +2460,11 @@ bool SolutionIsFeasible(const CpModelProto& model,
   // probably check that the response objective matches with the one we can
   // compute here. This might better be done in another function though.
   if (model.has_objective()) {
+    if (model.objective().has_real_domain()) {
+      VLOG(1)
+          << "An objective with a real domain requires continuous presolve.";
+      return false;
+    }
     int64_t inner_objective = 0;
     const int num_variables = model.objective().coeffs_size();
     for (int i = 0; i < num_variables; ++i) {

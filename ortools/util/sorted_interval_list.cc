@@ -14,6 +14,8 @@
 #include "ortools/util/sorted_interval_list.h"
 
 #include <algorithm>
+#include <cfenv>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +34,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "ortools/base/types.h"
+#include "ortools/util/full_precision_inequalities.h"
 #include "ortools/util/saturated_arithmetic.h"
 
 namespace operations_research {
@@ -159,6 +162,125 @@ Domain::Domain(int64_t left, int64_t right)
 
 Domain Domain::AllValues() { return Domain(kint64min, kint64max); }
 
+namespace {
+static_assert(std::numeric_limits<double>::is_iec559 &&
+              std::numeric_limits<double>::digits == 53);
+constexpr double kInf = std::numeric_limits<double>::infinity();
+using Bounds = ClosedRealInterval;
+
+// Outward-rounded arithmetic for binary64 endpoints. Every coefficient is an
+// integer. It may need TWO doubles to enclose it above 2^53.
+Bounds EncloseInteger(int64_t value) {
+  const auto [lo, hi] = Int64DoubleBounds(value);
+  return {lo, hi};
+}
+
+// Exact residual of a finite rounded sum (FastTwoSum).
+double SumError(double a, double b, double sum) {
+  if (std::abs(a) < std::abs(b)) std::swap(a, b);
+  return b - (sum - a);
+}
+
+double AddBound(double a, double b, bool upper) {
+  if (std::isinf(a) && b == -a) return upper ? kInf : -kInf;
+  const auto bounds = SumBounds(a, b);
+  return upper ? bounds.second : bounds.first;
+}
+
+bool CanRoundOutwards() {
+#if !defined(FLT_EVAL_METHOD) ||                      \
+    (FLT_EVAL_METHOD != 0 && FLT_EVAL_METHOD != 1) || \
+    defined(__FAST_MATH__) || defined(_M_FP_FAST) ||  \
+    (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0)
+  // x87 extended intermediates and reassociation can both lose the stored
+  // binary64 rounding residual, even when the thread rounds to nearest.
+  return false;
+#else
+  // Volatile inputs exercise this thread's underflow modes and the compiled
+  // addition, including compilers with individual reassociation flags.
+  volatile double min_normal = std::numeric_limits<double>::min();
+  volatile double min_subnormal = std::numeric_limits<double>::denorm_min();
+  volatile double one = 1.0;
+  volatile double small = 0x1p-54;
+  return std::fegetround() == FE_TONEAREST && min_normal * 0.5 > 0.0 &&
+         min_subnormal * 0x1p52 == min_normal &&
+         AddBound(one, small, true) == std::nextafter(1.0, kInf) &&
+         AddBound(-one, -small, false) == std::nextafter(-1.0, -kInf);
+#endif
+}
+
+Bounds Add(Bounds a, Bounds b) {
+  return {AddBound(a.start, b.start, false), AddBound(a.end, b.end, true)};
+}
+
+Bounds Scale(Bounds x, int64_t coefficient, bool divide) {
+  if (coefficient == 0) return {0, 0};
+  if (coefficient < 0) std::swap(x.start, x.end);
+  if (!divide) {
+    return {ProdBounds(x.start, coefficient).first,
+            ProdBounds(x.end, coefficient).second};
+  }
+  const Bounds c = EncloseInteger(coefficient);
+  const double lo = ExactQuotientLb(x.start, c.start);
+  const double hi = ExactQuotientUb(x.end, c.start);
+  if (c.start == c.end) return {lo, hi};
+  return {std::min(lo, ExactQuotientLb(x.start, c.end)),
+          std::max(hi, ExactQuotientUb(x.end, c.end))};
+}
+
+double RealProductBound(double a, double b, bool divide, bool upper) {
+  if (a == 0 || (!divide && b == 0)) return 0;
+  if (divide && std::isinf(b)) return 0;
+  const auto bounds = divide ? QuotientBounds(a, b) : ProdBounds(a, b);
+  return upper ? bounds.second : bounds.first;
+}
+
+Bounds ProductBounds(Bounds a, Bounds b, bool divide) {
+  Bounds result = {kInf, -kInf};
+  for (const double x : {a.start, a.end}) {
+    for (const double y : {b.start, b.end}) {
+      // The simultaneous limit inf/inf does not supply an extremum. The
+      // remaining corners give the range over all finite points.
+      if (divide && std::isinf(x) && std::isinf(y)) continue;
+      result.start =
+          std::min(result.start, RealProductBound(x, y, divide, false));
+      result.end = std::max(result.end, RealProductBound(x, y, divide, true));
+    }
+  }
+  return result;
+}
+}  // namespace
+
+bool ClosedRealInterval::SupportsOutwardRounding() {
+  return CanRoundOutwards();
+}
+
+ClosedRealInterval ClosedRealInterval::FromInteger(int64_t value) {
+  return EncloseInteger(value);
+}
+
+ClosedRealInterval ClosedRealInterval::AdditionWith(
+    ClosedRealInterval other) const {
+  return Add(*this, other);
+}
+
+ClosedRealInterval ClosedRealInterval::ScaledBy(int64_t coefficient,
+                                                bool divide) const {
+  CHECK(!divide || coefficient != 0);
+  return Scale(*this, coefficient, divide);
+}
+
+ClosedRealInterval ClosedRealInterval::ProductWith(
+    ClosedRealInterval other) const {
+  return ProductBounds(*this, other, false);
+}
+
+ClosedRealInterval ClosedRealInterval::QuotientBy(
+    ClosedRealInterval other) const {
+  CHECK(other.end < 0 || other.start > 0);
+  return ProductBounds(*this, other, true);
+}
+
 bool ClosedRealInterval::IsValid() const {
   constexpr double infinity = std::numeric_limits<double>::infinity();
   return start <= end && start != infinity && end != -infinity;
@@ -207,12 +329,101 @@ double Domain::RealMax() const {
 }
 
 bool Domain::ContainsReal(double value) const {
-  const auto intervals = RealIntervals();
   if (!std::isfinite(value)) return false;
+  if (!IsReal()) {
+    return value >= -0x1p63 && value < 0x1p63 && std::trunc(value) == value &&
+           Contains(static_cast<int64_t>(value));
+  }
+  const auto intervals = RealIntervals();
   const auto it = std::lower_bound(intervals.begin(), intervals.end(), value,
                                    [](const ClosedRealInterval& interval,
                                       double v) { return interval.end < v; });
   return it != intervals.end() && it->start <= value;
+}
+
+double Domain::RealFixedValue() const {
+  CHECK(IsFixed());
+  return RealMin();
+}
+
+std::optional<double> Domain::RealValueAtOrAfter(double value) const {
+  CHECK(std::isfinite(value));
+  for (const auto i : RealIntervals()) {
+    if (i.end >= value) return std::max(i.start, value);
+  }
+  return std::nullopt;
+}
+
+std::optional<double> Domain::RealValueAtOrBefore(double value) const {
+  CHECK(std::isfinite(value));
+  const auto pieces = RealIntervals();
+  for (auto it = pieces.rbegin(); it != pieces.rend(); ++it) {
+    if (it->start <= value) return std::min(it->end, value);
+  }
+  return std::nullopt;
+}
+
+double Domain::ClosestRealValue(double value) const {
+  CHECK(!IsEmpty());
+  const auto lower = RealValueAtOrBefore(value);
+  const auto upper = RealValueAtOrAfter(value);
+  if (!lower.has_value()) return *upper;
+  if (!upper.has_value() || *lower == *upper) return *lower;
+  CHECK(ClosedRealInterval::SupportsOutwardRounding());
+  const double dl = value - *lower;
+  const double du = *upper - value;
+  if (dl != du) return dl < du ? *lower : *upper;
+  // The exact distances cannot *both* exceed the largest finite double.
+  return SumError(value, -*lower, dl) < SumError(*upper, -value, du) ? *lower
+                                                                     : *upper;
+}
+
+std::optional<double> Domain::UniqueRealValueNotIn(const Domain& other) const {
+  CHECK(IsReal());
+  std::optional<double> point;
+  for (const auto i : RealIntervals()) {
+    if (i.start != i.end) {
+      // Removing a closed set from a nondegenerate interval never leaves an
+      // isolated point. A discrete other likewise cannot cover that interval.
+      if (!other.IsReal() || !FromRealIntervals({i}).IsIncludedIn(other))
+        return std::nullopt;
+    } else if (!other.ContainsReal(i.start)) {
+      if (point.has_value()) return std::nullopt;
+      point = i.start;
+    }
+  }
+  return point;
+}
+
+ClosedRealInterval Domain::BoundsHull() const {
+  CHECK(!IsEmpty());
+  if (IsReal()) return {RealMin(), RealMax()};
+  return {EncloseInteger(Min()).start, EncloseInteger(Max()).end};
+}
+
+Domain Domain::RealRelaxation() const {
+  if (IsReal()) return *this;
+  RealIntervalList pieces;
+  for (const ClosedInterval i : IntegerIntervals()) {
+    pieces.push_back(
+        {EncloseInteger(i.start).start, EncloseInteger(i.end).end});
+  }
+  return FromRealIntervals(pieces);
+}
+
+Domain Domain::IntegerProjection() const {
+  if (!IsReal()) return *this;
+  IntegerIntervalList pieces;
+  for (const auto i : RealIntervals()) {
+    if (i.start >= 0x1p63 || i.end < -0x1p63) continue;
+    const int64_t lo = i.start <= -0x1p63
+                           ? kint64min
+                           : static_cast<int64_t>(std::ceil(i.start));
+    const int64_t hi =
+        i.end >= 0x1p63 ? kint64max : static_cast<int64_t>(std::floor(i.end));
+    if (lo <= hi) pieces.emplace_back(lo, hi);
+  }
+  return FromIntervals(pieces);
 }
 
 Domain Domain::LowerOrEqual(int64_t value) { return Domain(kint64min, value); }
@@ -293,6 +504,11 @@ bool Domain::IsFixed() const {
 }
 
 int64_t Domain::Size() const {
+  if (IsReal()) {
+    for (const auto i : RealIntervals())
+      if (i.start != i.end) return kint64max;
+    return RealIntervals().size();
+  }
   const auto& intervals = IntegerIntervals();
   int64_t size = 0;
   for (const ClosedInterval interval : intervals) {
@@ -329,6 +545,12 @@ int64_t Domain::SmallestValue() const {
 }
 
 Domain Domain::PartAroundZero() const {
+  if (IsReal()) {
+    for (const auto piece : RealIntervals()) {
+      if (piece.start <= 0 && piece.end >= 0) return FromRealIntervals({piece});
+    }
+    return FromRealIntervals({});
+  }
   for (const ClosedInterval interval : IntegerIntervals()) {
     if (interval.start <= 0 && interval.end >= 0) {
       return Domain(interval.start, interval.end);
@@ -392,6 +614,16 @@ int64_t Domain::FixedValue() const {
 }
 
 bool Domain::Contains(int64_t value) const {
+  if (IsReal()) {
+    const auto point = EncloseInteger(value);
+    // When the integer lies strictly between adjacent doubles, an interval
+    // with binary64 endpoints contains it iff it contains both endpoints.
+    for (const auto interval : RealIntervals()) {
+      if (interval.start > point.start) break;
+      if (interval.end >= point.end) return true;
+    }
+    return false;
+  }
   const auto& intervals = IntegerIntervals();
   // Because we only compare by start and there is no duplicate starts, this
   // should be the next interval after the one that has a chance to contains
@@ -449,14 +681,23 @@ bool VisitIntersections(const Intervals& a, const Intervals& b,
 }  // namespace
 
 bool Domain::IsIncludedIn(const Domain& domain) const {
-  CHECK_EQ(IsReal(), domain.IsReal());
+  if (IsReal() != domain.IsReal()) {
+    if (!IsReal()) return IsIncludedIn(domain.IntegerProjection());
+    for (const auto i : RealIntervals()) {
+      if (i.start != i.end || !domain.ContainsReal(i.start)) return false;
+    }
+    return true;
+  }
   if (IsReal())
     return IncludedIntervals(RealIntervals(), domain.RealIntervals());
   return IncludedIntervals(IntegerIntervals(), domain.IntegerIntervals());
 }
 
 bool Domain::OverlapsWith(const Domain& domain) const {
-  CHECK_EQ(IsReal(), domain.IsReal());
+  if (IsReal() != domain.IsReal()) {
+    return IsReal() ? IntegerProjection().OverlapsWith(domain)
+                    : OverlapsWith(domain.IntegerProjection());
+  }
   const auto stop = [](auto, auto) { return true; };
   if (IsReal())
     return VisitIntersections(RealIntervals(), domain.RealIntervals(), stop);
@@ -465,7 +706,31 @@ bool Domain::OverlapsWith(const Domain& domain) const {
                             stop);
 }
 
+std::optional<Domain> Domain::TryComplement() const {
+  if (!IsReal()) return Complement();
+  if (IsEmpty()) return AllReals();
+  if (*this == AllReals()) return FromRealIntervals({});
+  return std::nullopt;
+}
+
+Domain Domain::ClosureOfComplement() const {
+  if (!IsReal()) return Complement();
+  RealIntervalList pieces;
+  double left = -kInf;
+  for (const auto i : RealIntervals()) {
+    if (left < i.start) pieces.push_back({left, i.start});
+    left = i.end;
+  }
+  if (left < kInf) pieces.push_back({left, kInf});
+  return FromRealIntervals(pieces);
+}
+
 Domain Domain::Complement() const {
+  if (IsReal()) {
+    const auto exact = TryComplement();
+    CHECK(exact.has_value()) << "Real complement needs open endpoints";
+    return *exact;
+  }
   Domain result;
   auto& output = result.IntegerIntervals();
   int64_t next_start = kint64min;
@@ -512,7 +777,10 @@ void Domain::NegateInPlace() {
 }
 
 Domain Domain::IntersectionWith(const Domain& domain) const {
-  CHECK_EQ(IsReal(), domain.IsReal());
+  if (IsReal() != domain.IsReal()) {
+    return IsReal() ? IntegerProjection().IntersectionWith(domain)
+                    : IntersectionWith(domain.IntegerProjection());
+  }
   if (!IsReal() && NumIntervals() == 1 && domain.NumIntervals() == 1) {
     const auto& a = IntegerIntervals().front();
     const auto& b = domain.IntegerIntervals().front();
@@ -539,6 +807,8 @@ Domain Domain::IntersectionWith(const Domain& domain) const {
 }
 
 std::optional<int64_t> Domain::UniqueValueNotIn(const Domain& other) const {
+  if (!IsReal() && other.IsReal())
+    return UniqueValueNotIn(other.IntegerProjection());
   std::optional<int64_t> result;
   int i = 0;
   const auto& to_exclude = other.IntegerIntervals();
@@ -574,8 +844,40 @@ std::optional<int64_t> Domain::UniqueValueNotIn(const Domain& other) const {
   return result;
 }
 
+std::optional<Domain> Domain::TryUnionWith(const Domain& domain,
+                                           int max_new_intervals) const {
+  if (IsReal() == domain.IsReal()) return UnionWith(domain);
+  const Domain& real = IsReal() ? *this : domain;
+  const Domain& integers = IsReal() ? domain : *this;
+  const Domain uncovered =
+      integers.IntersectionWith(real.IntegerProjection().Complement());
+  if (uncovered.Size() > max_new_intervals) return std::nullopt;
+  if (uncovered.IsEmpty()) return real;
+
+  // Every uncovered integer is a separate component, even when consecutive
+  // integers or their binary64 encodings are adjacent. Merge the two sorted
+  // sequences without filling the real gaps between singletons.
+  Domain result = FromRealIntervals({});
+  auto& output = std::get<RealIntervalList>(result.data_);
+  const auto pieces = real.RealIntervals();
+  auto it = pieces.begin();
+  for (const int64_t value : uncovered.Values()) {
+    const auto point = EncloseInteger(value);
+    if (point.start != point.end) return std::nullopt;
+    while (it != pieces.end() && it->end < point.start) output.push_back(*it++);
+    output.push_back(point);
+  }
+  output.insert(output.end(), it, pieces.end());
+  return result;
+}
+
 Domain Domain::UnionWith(const Domain& domain) const {
-  CHECK_EQ(IsReal(), domain.IsReal());
+  if (IsReal() != domain.IsReal()) {
+    auto exact = TryUnionWith(domain);
+    CHECK(exact.has_value()) << "Mixed union needs representable singletons "
+                                "within the interval budget; use TryUnionWith";
+    return *std::move(exact);
+  }
   if (IsReal()) {
     const auto a = RealIntervals();
     const auto b = domain.RealIntervals();
@@ -595,6 +897,17 @@ Domain Domain::UnionWith(const Domain& domain) const {
 
 // TODO(user): Use a better algorithm.
 Domain Domain::AdditionWith(const Domain& domain) const {
+  if (IsReal() || domain.IsReal()) {
+    if (!IsReal()) return RealRelaxation().AdditionWith(domain);
+    if (!domain.IsReal()) return AdditionWith(domain.RealRelaxation());
+    CHECK(ClosedRealInterval::SupportsOutwardRounding());
+    RealIntervalList pieces;
+    for (const auto a : RealIntervals()) {
+      for (const auto b : domain.RealIntervals())
+        pieces.push_back(a.AdditionWith(b));
+    }
+    return FromRealIntervals(pieces);
+  }
   Domain result;
   auto& output = result.IntegerIntervals();
 
@@ -624,7 +937,8 @@ Domain Domain::AdditionWith(const Domain& domain) const {
 }
 
 Domain Domain::RelaxIfTooComplex() const {
-  CHECK(!IsReal());
+  if (IsReal() && NumIntervals() > kDomainComplexityLimit)
+    return FromRealIntervals({BoundsHull()});
   if (NumIntervals() > kDomainComplexityLimit) {
     return Domain(Min(), Max());
   } else {
@@ -633,6 +947,20 @@ Domain Domain::RelaxIfTooComplex() const {
 }
 
 Domain Domain::MultiplicationBy(int64_t coeff, bool* exact) const {
+  if (IsReal()) {
+    CHECK(ClosedRealInterval::SupportsOutwardRounding());
+    if (exact != nullptr) *exact = true;
+    RealIntervalList pieces;
+    for (const auto i : RealIntervals()) {
+      pieces.push_back(i.ScaledBy(coeff, false));
+      if (exact == nullptr) continue;
+      for (const double x : {i.start, i.end}) {
+        const auto endpoint = Scale({x, x}, coeff, false);
+        if (endpoint.start != endpoint.end) *exact = false;
+      }
+    }
+    return FromRealIntervals(pieces);
+  }
   const auto& intervals = IntegerIntervals();
   if (exact != nullptr) *exact = true;
   if (intervals.empty()) return {};
@@ -672,7 +1000,7 @@ Domain Domain::MultiplicationBy(int64_t coeff, bool* exact) const {
 }
 
 Domain Domain::ContinuousMultiplicationBy(int64_t coeff) const {
-  CHECK(!IsReal());
+  if (IsReal()) return MultiplicationBy(coeff);
   Domain result = *this;
   auto& output = result.IntegerIntervals();
   if (coeff < 0) {
@@ -693,6 +1021,18 @@ Domain Domain::ContinuousMultiplicationBy(int64_t coeff) const {
 }
 
 Domain Domain::ContinuousMultiplicationBy(const Domain& domain) const {
+  if (IsReal() || domain.IsReal()) {
+    if (!IsReal()) return RealRelaxation().ContinuousMultiplicationBy(domain);
+    if (!domain.IsReal())
+      return ContinuousMultiplicationBy(domain.RealRelaxation());
+    CHECK(ClosedRealInterval::SupportsOutwardRounding());
+    RealIntervalList pieces;
+    for (const auto a : RealIntervals()) {
+      for (const auto b : domain.RealIntervals())
+        pieces.push_back(a.ProductWith(b));
+    }
+    return FromRealIntervals(pieces);
+  }
   Domain result;
   auto& output = result.IntegerIntervals();
   const auto& rhs = domain.IntegerIntervals();
@@ -714,8 +1054,14 @@ Domain Domain::ContinuousMultiplicationBy(const Domain& domain) const {
 }
 
 Domain Domain::DivisionBy(int64_t coeff) const {
-  CHECK(!IsReal());
   CHECK_NE(coeff, 0);
+  if (IsReal()) {
+    CHECK(ClosedRealInterval::SupportsOutwardRounding());
+    RealIntervalList pieces;
+    for (const auto i : RealIntervals())
+      pieces.push_back(i.ScaledBy(coeff, true));
+    return FromRealIntervals(pieces);
+  }
   Domain result = *this;
   auto& output = result.IntegerIntervals();
   const int64_t abs_coeff = std::abs(coeff);
@@ -729,7 +1075,10 @@ Domain Domain::DivisionBy(int64_t coeff) const {
 }
 
 Domain Domain::InverseMultiplicationBy(const int64_t coeff) const {
-  CHECK(!IsReal());
+  if (IsReal()) {
+    if (coeff != 0) return DivisionBy(coeff);
+    return Contains(0) ? AllReals() : FromRealIntervals({});
+  }
   if (coeff == 0) {
     return Contains(0) ? Domain::AllValues() : Domain();
   }
@@ -791,8 +1140,30 @@ Domain Domain::PositiveModuloBySuperset(const Domain& modulo) const {
 }
 
 Domain Domain::DivisionBySuperset(const Domain& divisor) const {
-  CHECK(!IsReal());
-  CHECK(!divisor.IsReal());
+  if (IsReal() || divisor.IsReal()) {
+    if (!IsReal()) return RealRelaxation().DivisionBySuperset(divisor);
+    if (!divisor.IsReal()) return DivisionBySuperset(divisor.RealRelaxation());
+    CHECK(ClosedRealInterval::SupportsOutwardRounding());
+    RealIntervalList pieces;
+    for (const auto a : RealIntervals()) {
+      for (const auto b : divisor.RealIntervals()) {
+        if (b.end < 0 || b.start > 0) {
+          pieces.push_back(a.QuotientBy(b));
+          continue;
+        }
+        // Exclude zero itself but include the one-sided limits of 1/b.
+        if (b.start < 0) {
+          pieces.push_back(a.ProductWith(
+              {-kInf, RealProductBound(1.0, b.start, true, true)}));
+        }
+        if (b.end > 0) {
+          pieces.push_back(
+              a.ProductWith({RealProductBound(1.0, b.end, true, false), kInf}));
+        }
+      }
+    }
+    return FromRealIntervals(pieces);
+  }
   if (IsEmpty() || divisor.IsEmpty()) return Domain();
   // The division takes its extreme values either on the extreme values of the
   // dividend and the extreme values of the divisor or the closest the divisor
@@ -832,7 +1203,17 @@ Domain Domain::DivisionBySuperset(const Domain& divisor) const {
 }
 
 Domain Domain::SquareSuperset() const {
-  CHECK(!IsReal());
+  if (IsReal()) {
+    CHECK(ClosedRealInterval::SupportsOutwardRounding());
+    RealIntervalList pieces;
+    for (auto i : RealIntervals()) {
+      const auto [lo, hi] = std::minmax({std::abs(i.start), std::abs(i.end)});
+      const double m = (i.start <= 0 && i.end >= 0) ? 0 : lo;
+      pieces.push_back({RealProductBound(m, m, false, false),
+                        RealProductBound(hi, hi, false, true)});
+    }
+    return FromRealIntervals(pieces);
+  }
   if (IsEmpty()) return Domain();
   const Domain abs_domain =
       IntersectionWith({0, kint64max})
@@ -910,7 +1291,16 @@ ClosedInterval EvaluateQuadraticProdInterval(int64_t a, int64_t b, int64_t c,
 
 Domain Domain::QuadraticSuperset(int64_t a, int64_t b, int64_t c,
                                  int64_t d) const {
-  CHECK(!IsReal());
+  if (IsReal()) {
+    CHECK(ClosedRealInterval::SupportsOutwardRounding());
+    RealIntervalList pieces;
+    for (const auto x : RealIntervals()) {
+      const auto left = x.ScaledBy(a, false).AdditionWith(EncloseInteger(b));
+      const auto right = x.ScaledBy(c, false).AdditionWith(EncloseInteger(d));
+      pieces.push_back(left.ProductWith(right));
+    }
+    return FromRealIntervals(pieces);
+  }
   if (IsEmpty()) return Domain();
 
   if (Size() < kDomainComplexityLimit) {
@@ -948,7 +1338,30 @@ Domain Domain::QuadraticSuperset(int64_t a, int64_t b, int64_t c,
 //  - Take the two extreme points (min and max) in interval \inter implied.
 //  - Append to result [min, max] if these points exists.
 Domain Domain::SimplifyUsingImpliedDomain(const Domain& implied_domain) const {
-  CHECK(!IsReal());
+  if (IsReal() || implied_domain.IsReal()) {
+    if (!IsReal())
+      return SimplifyUsingImpliedDomain(implied_domain.IntegerProjection());
+    // Keep a real row when all implied values happen to be integral. The
+    // discrete implied values might not be representable as binary64 points.
+    if (!implied_domain.IsReal()) return *this;
+    const Domain inter = IntersectionWith(implied_domain);
+    RealIntervalList pieces;
+    size_t j = 0;
+    for (const auto i : inter.RealIntervals()) {
+      if (!pieces.empty()) {
+        const double prev = pieces.back().end;
+        const auto implied = implied_domain.RealIntervals();
+        while (j < implied.size() && implied[j].end <= prev) ++j;
+        // No implied point lies in the open gap (prev,i.start).
+        if (j == implied.size() || implied[j].start >= i.start) {
+          pieces.back().end = i.end;
+          continue;
+        }
+      }
+      pieces.push_back(i);
+    }
+    return FromRealIntervals(pieces);
+  }
   const auto& implied_intervals = implied_domain.IntegerIntervals();
   Domain result;
   auto& output = result.IntegerIntervals();

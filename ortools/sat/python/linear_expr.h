@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -606,6 +607,20 @@ class NotBooleanVariable : public Literal {
 /// A class to hold a linear expression with bounds.
 class BoundedLinearExpression {
  public:
+  enum class Relation { kDomain, kEq, kNe, kLt, kLe, kGt, kGe };
+  // Comparisons remember the original relation; a strict integer inequality
+  // is encoded with +/-1 and cannot be interpreted as a real interval.
+  Relation relation() const { return relation_; }
+  int64_t integer_rhs() const { return integer_rhs_; }
+  std::optional<double> real_rhs() const { return real_rhs_; }
+  void SetRealRelation(Relation relation, double rhs) {
+    relation_ = relation;
+    real_rhs_ = rhs;
+  }
+  void SetRelation(Relation relation, int64_t rhs) {
+    relation_ = relation;
+    integer_rhs_ = rhs;
+  }
   /// Creates a BoundedLinearExpression representing `expr in domain`.
   BoundedLinearExpression(std::shared_ptr<LinearExpr> expr,
                           const Domain& bounds);
@@ -636,6 +651,9 @@ class BoundedLinearExpression {
   std::vector<int64_t> coeffs_;
   int64_t offset_;
   const Domain bounds_;
+  Relation relation_ = Relation::kDomain;
+  int64_t integer_rhs_ = 0;
+  std::optional<double> real_rhs_;
   bool ok_ = true;
 };
 

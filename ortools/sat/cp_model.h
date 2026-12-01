@@ -38,6 +38,7 @@
 #ifndef ORTOOLS_SAT_CP_MODEL_H_
 #define ORTOOLS_SAT_CP_MODEL_H_
 
+#include <concepts>
 #include <cstdint>
 #include <initializer_list>
 #include <iosfwd>
@@ -161,9 +162,7 @@ class IntVar {
 
   /// Cast IntVar -> BoolVar.
   ///
-  /// Warning: The domain of the var must be within {0,1}. If not, we crash
-  /// in debug mode, and in opt mode you will get an invalid model if you use
-  /// this BoolVar anywhere since it will not have a valid domain.
+  /// Requires the domain to be a nonempty subset of {0,1}.
   BoolVar ToBoolVar() const;
 
   /// Sets the name of the variable.
@@ -203,6 +202,30 @@ class IntVar {
 };
 
 std::ostream& operator<<(std::ostream& os, const IntVar& var);
+
+/// A real-valued variable in the same model index space as BoolVar and IntVar.
+/// Its domain is a finite union of closed intervals over the reals.
+class RealVar {
+ public:
+  RealVar() = default;
+  RealVar WithName(absl::string_view name);
+  std::string Name() const;
+  ::operations_research::Domain Domain() const;
+  std::string DebugString() const;
+  int index() const { return index_; }
+  bool operator==(const RealVar& other) const {
+    return builder_ == other.builder_ && index_ == other.index_;
+  }
+
+ private:
+  friend class CpModelBuilder;
+  RealVar(int index, CpModelBuilder* builder)
+      : builder_(builder), index_(index) {}
+  CpModelBuilder* builder_ = nullptr;
+  int index_ = kint32min;
+};
+
+std::ostream& operator<<(std::ostream& os, const RealVar& var);
 
 /**
  * A dedicated container for linear expressions.
@@ -250,14 +273,20 @@ class LinearExpr {
 
   /// Constructs a linear expression from an integer variable.
   LinearExpr(IntVar var);
+  LinearExpr(RealVar var);
 
   /// Constructs a constant linear expression.
   LinearExpr(int64_t constant);
+  // A nonintegral value requires a typed RHS, a real constant variable, or a
+  // DoubleLinearExpr objective. Never silently truncate it to int64.
+  template <std::floating_point T>
+  LinearExpr(T constant) = delete;
 
   // NOLINTEND(google-explicit-constructor)
 
   /// Constructs the sum of a list of variables.
   static LinearExpr Sum(absl::Span<const IntVar> vars);
+  static LinearExpr Sum(absl::Span<const RealVar> vars);
 
   /// Constructs the sum of a list of Boolean variables.
   static LinearExpr Sum(absl::Span<const BoolVar> vars);
@@ -271,7 +300,12 @@ class LinearExpr {
                                 absl::Span<const int64_t> coeffs);
 
   /// Constructs var * coefficient.
+  static LinearExpr WeightedSum(absl::Span<const RealVar> vars,
+                                absl::Span<const int64_t> coeffs);
   static LinearExpr Term(IntVar var, int64_t coefficient);
+  static LinearExpr Term(RealVar var, int64_t coefficient);
+  template <typename Variable, std::floating_point T>
+  static LinearExpr Term(Variable var, T coefficient) = delete;
 
   /// Constructs bool * coefficient.
   static LinearExpr Term(BoolVar var, int64_t coefficient);
@@ -283,6 +317,8 @@ class LinearExpr {
   LinearExpr& operator+=(const LinearExpr& other);
   LinearExpr& operator-=(const LinearExpr& other);
   LinearExpr& operator*=(int64_t factor);
+  template <std::floating_point T>
+  LinearExpr& operator*=(T factor) = delete;
 
   /// Returns the vector of variable indices.
   const std::vector<int>& variables() const { return variables_; }
@@ -351,6 +387,7 @@ class DoubleLinearExpr {
 
   /// Constructs a linear expression from an integer variable.
   explicit DoubleLinearExpr(IntVar var);
+  explicit DoubleLinearExpr(RealVar var);
 
   /// Constructs a constant linear expression.
   explicit DoubleLinearExpr(double constant);
@@ -360,6 +397,7 @@ class DoubleLinearExpr {
 
   /// Adds a single integer variable to the linear expression.
   DoubleLinearExpr& operator+=(IntVar var);
+  DoubleLinearExpr& operator+=(RealVar var);
   DoubleLinearExpr& operator+=(BoolVar var);
 
   /// Adds another linear expression to the linear expression.
@@ -367,6 +405,7 @@ class DoubleLinearExpr {
 
   /// Adds a term (var * coeff) to the linear expression.
   DoubleLinearExpr& AddTerm(IntVar var, double coeff);
+  DoubleLinearExpr& AddTerm(RealVar var, double coeff);
   DoubleLinearExpr& AddTerm(BoolVar var, double coeff);
 
   /// Adds a linear expression to the double linear expression.
@@ -377,6 +416,7 @@ class DoubleLinearExpr {
 
   /// Adds a single integer variable to the linear expression.
   DoubleLinearExpr& operator-=(IntVar var);
+  DoubleLinearExpr& operator-=(RealVar var);
 
   /// Adds another linear expression to the linear expression.
   DoubleLinearExpr& operator-=(const DoubleLinearExpr& expr);
@@ -386,6 +426,7 @@ class DoubleLinearExpr {
 
   /// Constructs the sum of a list of variables.
   static DoubleLinearExpr Sum(absl::Span<const IntVar> vars);
+  static DoubleLinearExpr Sum(absl::Span<const RealVar> vars);
 
   /// Constructs the sum of a list of Boolean variables.
   static DoubleLinearExpr Sum(absl::Span<const BoolVar> vars);
@@ -396,6 +437,9 @@ class DoubleLinearExpr {
 
   /// Constructs the scalar product of Boolean variables and coefficients.
   static DoubleLinearExpr WeightedSum(absl::Span<const BoolVar> vars,
+                                      absl::Span<const double> coeffs);
+
+  static DoubleLinearExpr WeightedSum(absl::Span<const RealVar> vars,
                                       absl::Span<const double> coeffs);
 
   /// Returns the vector of variable indices.
@@ -732,6 +776,9 @@ class ReservoirConstraint : public Constraint {
    * `time` must be an affine expression.
    */
   ReservoirConstraint& AddEvent(LinearExpr time, int64_t level_change);
+  ReservoirConstraint& AddEvent(LinearExpr time, LinearExpr level_change);
+  template <std::floating_point T>
+  ReservoirConstraint& AddEvent(LinearExpr time, T level_change);
 
   /**
    * Adds an optional event
@@ -740,6 +787,12 @@ class ReservoirConstraint : public Constraint {
    * `level_change` at time `time`. `time` must be an affine expression.
    */
   ReservoirConstraint& AddOptionalEvent(LinearExpr time, int64_t level_change,
+                                        BoolVar is_active);
+  ReservoirConstraint& AddOptionalEvent(LinearExpr time,
+                                        LinearExpr level_change,
+                                        BoolVar is_active);
+  template <std::floating_point T>
+  ReservoirConstraint& AddOptionalEvent(LinearExpr time, T level_change,
                                         BoolVar is_active);
 
  private:
@@ -848,6 +901,11 @@ class CpModelBuilder {
   /// Creates an integer variable with the given domain.
   IntVar NewIntVar(const Domain& domain);
 
+  /// Creates a continuous variable. Use a real Domain for a union of intervals.
+  RealVar NewRealVar(const Domain& domain = Domain::AllReals());
+  RealVar NewRealVar(double lower, double upper);
+  RealVar NewRealConstant(double value);
+
   /// Creates a Boolean variable.
   BoolVar NewBoolVar();
 
@@ -872,6 +930,10 @@ class CpModelBuilder {
 
   /// Creates an interval variable with a fixed size.
   IntervalVar NewFixedSizeIntervalVar(const LinearExpr& start, int64_t size);
+  template <std::floating_point T>
+  IntervalVar NewFixedSizeIntervalVar(const LinearExpr& start, T size) {
+    return NewRealFixedSizeInterval(start, size, nullptr);
+  }
 
   /// Creates an optional interval variable from 3 affine expressions and a
   /// Boolean variable.
@@ -883,6 +945,12 @@ class CpModelBuilder {
   IntervalVar NewOptionalFixedSizeIntervalVar(const LinearExpr& start,
                                               int64_t size, BoolVar presence);
 
+  template <std::floating_point T>
+  IntervalVar NewOptionalFixedSizeIntervalVar(const LinearExpr& start, T size,
+                                              BoolVar presence) {
+    return NewRealFixedSizeInterval(start, size, &presence);
+  }
+
   /// It is sometimes convenient when building a model to create a bunch of
   /// variables that will later be fixed. Instead of doing AddEquality(var,
   /// value) which adds a constraint, these functions modify directly the
@@ -893,6 +961,7 @@ class CpModelBuilder {
   /// given variable domain. You can still use AddEquality() if this is not what
   /// you want.
   void FixVariable(IntVar var, int64_t value);
+  void FixVariable(RealVar var, double value);
   void FixVariable(BoolVar var, bool value);
 
   /// Adds the constraint that at least one of the literals must be true.
@@ -945,8 +1014,43 @@ class CpModelBuilder {
   /// Adds left != right.
   Constraint AddNotEqual(const LinearExpr& left, const LinearExpr& right);
 
+  // Floating-point scalar bounds use binary64. Expression coefficients remain
+  // integral; the non-strict comparisons write the real RHS directly.
+  // Use NewRealConstant(value) for fractional offsets inside expressions.
+  template <typename L, typename R>
+    requires(std::floating_point<L> || std::floating_point<R>)
+  Constraint AddEquality(const L& left, const R& right) {
+    return CompareWithScalar(left, right, true, true);
+  }
+  template <typename L, typename R>
+    requires(std::floating_point<L> || std::floating_point<R>)
+  Constraint AddLessOrEqual(const L& left, const R& right) {
+    return CompareWithScalar(left, right, false, true);
+  }
+  template <typename L, typename R>
+    requires(std::floating_point<L> || std::floating_point<R>)
+  Constraint AddGreaterOrEqual(const L& left, const R& right) {
+    return CompareWithScalar(left, right, true, false);
+  }
+  template <typename L, typename R>
+    requires(std::floating_point<L> || std::floating_point<R>)
+  Constraint AddLessThan(const L& left, const R& right) {
+    return AddLessThan(ComparisonOperand(left), ComparisonOperand(right));
+  }
+  template <typename L, typename R>
+    requires(std::floating_point<L> || std::floating_point<R>)
+  Constraint AddGreaterThan(const L& left, const R& right) {
+    return AddGreaterThan(ComparisonOperand(left), ComparisonOperand(right));
+  }
+  template <typename L, typename R>
+    requires(std::floating_point<L> || std::floating_point<R>)
+  Constraint AddNotEqual(const L& left, const R& right) {
+    return AddNotEqual(ComparisonOperand(left), ComparisonOperand(right));
+  }
+
   /// This constraint forces all variables to have different values.
   Constraint AddAllDifferent(absl::Span<const IntVar> vars);
+  Constraint AddAllDifferent(absl::Span<const RealVar> vars);
 
   /// This constraint forces all expressions to have different values.
   Constraint AddAllDifferent(absl::Span<const LinearExpr> exprs);
@@ -957,6 +1061,9 @@ class CpModelBuilder {
   /// Adds the element constraint: variables[index] == target
   Constraint AddVariableElement(LinearExpr index,
                                 absl::Span<const IntVar> variables,
+                                LinearExpr target);
+  Constraint AddVariableElement(LinearExpr index,
+                                absl::Span<const RealVar> variables,
                                 LinearExpr target);
 
   /// Adds the element constraint: expressions[index] == target.
@@ -1024,6 +1131,7 @@ class CpModelBuilder {
    * Adds an allowed assignments constraint.
    */
   TableConstraint AddAllowedAssignments(absl::Span<const IntVar> variables);
+  TableConstraint AddAllowedAssignments(absl::Span<const RealVar> variables);
 
   /**
    * Adds an allowed assignments constraint.
@@ -1048,6 +1156,7 @@ class CpModelBuilder {
    * Adds a forbidden assignments constraint.
    */
   TableConstraint AddForbiddenAssignments(absl::Span<const IntVar> variables);
+  TableConstraint AddForbiddenAssignments(absl::Span<const RealVar> variables);
 
   /**
    * Adds a forbidden assignments constraint.
@@ -1132,6 +1241,8 @@ class CpModelBuilder {
   /// Adds target == min(vars).
   Constraint AddMinEquality(const LinearExpr& target,
                             absl::Span<const IntVar> vars);
+  Constraint AddMinEquality(const LinearExpr& target,
+                            absl::Span<const RealVar> vars);
 
   /// Adds target == min(exprs).
   Constraint AddMinEquality(const LinearExpr& target,
@@ -1144,6 +1255,8 @@ class CpModelBuilder {
   /// Adds target == max(vars).
   Constraint AddMaxEquality(const LinearExpr& target,
                             absl::Span<const IntVar> vars);
+  Constraint AddMaxEquality(const LinearExpr& target,
+                            absl::Span<const RealVar> vars);
 
   /// Adds target == max(exprs).
   Constraint AddMaxEquality(const LinearExpr& target,
@@ -1172,6 +1285,8 @@ class CpModelBuilder {
   /// Adds target == prod(vars).
   Constraint AddMultiplicationEquality(const LinearExpr& target,
                                        absl::Span<const IntVar> vars);
+  Constraint AddMultiplicationEquality(const LinearExpr& target,
+                                       absl::Span<const RealVar> vars);
 
   /// Adds target == prod(vars).
   Constraint AddMultiplicationEquality(const LinearExpr& target,
@@ -1215,6 +1330,15 @@ class CpModelBuilder {
   /// Note that the coefficients will be internally scaled to integer.
   void Maximize(const DoubleLinearExpr& expr);
 
+  /// Restricts the raw activity of the current integer-coefficient objective.
+  /// This is the sum of the stored terms, before the offset and scaling factor.
+  /// Maximize() stores negated terms. Real activity requires a real domain.
+  /// An empty real domain makes the model infeasible.
+  void SetObjectiveDomain(const Domain& domain);
+
+  /// Clears the activity restriction and retains the current objective.
+  void ClearObjectiveDomain();
+
   /// Removes the objective from the model.
   void ClearObjective();
 
@@ -1224,6 +1348,10 @@ class CpModelBuilder {
   /// Adds a decision strategy on a list of integer variables.
   void AddDecisionStrategy(
       absl::Span<const IntVar> variables,
+      DecisionStrategyProto::VariableSelectionStrategy var_strategy,
+      DecisionStrategyProto::DomainReductionStrategy domain_strategy);
+  void AddDecisionStrategy(
+      absl::Span<const RealVar> variables,
       DecisionStrategyProto::VariableSelectionStrategy var_strategy,
       DecisionStrategyProto::DomainReductionStrategy domain_strategy);
 
@@ -1247,6 +1375,7 @@ class CpModelBuilder {
 
   /// Adds hinting to a variable.
   void AddHint(IntVar var, int64_t value);
+  void AddHint(RealVar var, double value);
 
   /// Adds hinting to a Boolean variable.
   void AddHint(BoolVar var, bool value);
@@ -1279,6 +1408,9 @@ class CpModelBuilder {
   /// Returns the integer variable from its index in the proto.
   IntVar GetIntVarFromProtoIndex(int index);
 
+  /// Retrieves a continuous variable by its model index.
+  RealVar GetRealVarFromProtoIndex(int index);
+
   /// Returns the interval variable from its index in the proto.
   IntervalVar GetIntervalVarFromProtoIndex(int index);
 
@@ -1310,6 +1442,38 @@ class CpModelBuilder {
   // variable.
   int GetOrCreateIntegerView(int bool_index);
 
+  template <typename T>
+  decltype(auto) ComparisonOperand(const T& operand) {
+    if constexpr (std::floating_point<T>) {
+      static_assert(sizeof(T) <= sizeof(double), "Use binary64 endpoints");
+      return LinearExpr(NewRealConstant(operand));
+    } else {
+      return (operand);
+    }
+  }
+
+  template <typename L, typename R>
+  Constraint CompareWithScalar(const L& left, const R& right, bool lower,
+                               bool upper) {
+    if constexpr (std::floating_point<R>) {
+      static_assert(sizeof(R) <= sizeof(double), "Use binary64 endpoints");
+      return AddScalarBound(ComparisonOperand(left), right, lower, upper);
+    } else {
+      return CompareWithScalar(right, left, upper, lower);
+    }
+  }
+  Constraint AddScalarBound(const LinearExpr& expr, double bound, bool lower,
+                            bool upper);
+  LinearExpr IntegerValueInDomain(const Domain& domain);
+
+  IntervalVar NewIntegerFixedSizeInterval(const LinearExpr& start, int64_t size,
+                                          const BoolVar* presence);
+  IntervalVar NewRealFixedSizeInterval(const LinearExpr& start, double size,
+                                       const BoolVar* presence);
+  bool HasRealTerm(const LinearExpr& expr) const;
+  Constraint AddRealComparison(const LinearExpr& left, const LinearExpr& right,
+                               double lower, double upper);
+
   void FillLinearTerms(const LinearExpr& left, const LinearExpr& right,
                        LinearConstraintProto* proto);
 
@@ -1318,8 +1482,22 @@ class CpModelBuilder {
   absl::flat_hash_map<int, int> negative_bool_index_to_integer_index_map_;
 };
 
+template <std::floating_point T>
+ReservoirConstraint& ReservoirConstraint::AddEvent(LinearExpr time, T change) {
+  return AddEvent(std::move(time), builder_->NewRealConstant(change));
+}
+
+template <std::floating_point T>
+ReservoirConstraint& ReservoirConstraint::AddOptionalEvent(LinearExpr time,
+                                                           T change,
+                                                           BoolVar active) {
+  return AddOptionalEvent(std::move(time), builder_->NewRealConstant(change),
+                          active);
+}
+
 /// Evaluates the value of a linear expression in a solver response.
 int64_t SolutionIntegerValue(const CpSolverResponse& r, const LinearExpr& expr);
+int64_t SolutionIntegerValue(const CpSolverResponse& r, RealVar var) = delete;
 
 /// Evaluates the value of a Boolean literal in a solver response.
 bool SolutionBooleanValue(const CpSolverResponse& r, BoolVar x);
@@ -1374,6 +1552,13 @@ inline LinearExpr operator-(LinearExpr&& lhs, const LinearExpr& rhs) {
   return std::move(lhs);
 }
 inline LinearExpr operator-(const LinearExpr& lhs, LinearExpr&& rhs) {
+  if (&lhs == &rhs || rhs.constant() == std::numeric_limits<int64_t>::min()) {
+    // Preserve an aliased left operand. The difference can also fit even
+    // though the negated right offset does not.
+    LinearExpr result(lhs);
+    result -= rhs;
+    return result;
+  }
   rhs *= -1;
   rhs += lhs;
   return std::move(rhs);
@@ -1393,6 +1578,17 @@ inline LinearExpr operator*(int64_t factor, LinearExpr expr) {
 }
 
 // For DoubleLinearExpr.
+
+// Fractional coefficients form floating-point objectives. Linear constraints
+// accept integer coefficients, so cannot silently truncate a multiplier.
+template <std::floating_point T>
+DoubleLinearExpr operator*(const LinearExpr& expr, T factor) {
+  return DoubleLinearExpr().AddExpression(expr, factor);
+}
+template <std::floating_point T>
+DoubleLinearExpr operator*(T factor, const LinearExpr& expr) {
+  return expr * factor;
+}
 
 inline DoubleLinearExpr operator-(DoubleLinearExpr expr) {
   expr *= -1;

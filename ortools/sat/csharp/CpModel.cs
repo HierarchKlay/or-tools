@@ -107,6 +107,80 @@ namespace Google.OrTools.Sat {
       return TrueLiteral().Not();
     }
 
+    /// <summary>Creates a continuous variable on the closed interval [lb, ub].</summary>
+    public RealVar NewRealVar(double lb, double ub, string name) {
+      return NewRealVarFromIntervals(new double[] { lb, ub }, name);
+    }
+
+    /// <summary>Creates a real variable from nonempty, sorted, disjoint closed intervals.</summary>
+    public RealVar NewRealVarFromIntervals(double[] endpoints, string name) {
+      if (endpoints.Length == 0) {
+        throw new ArgumentException("A variable domain must be nonempty", nameof(endpoints));
+      }
+      var variable = new IntegerVariableProto { Name = name, RealDomain = RealDomain(endpoints) };
+      int index = model_.Variables.Count;
+      model_.Variables.Add(variable);
+      return new RealVar(model_, index);
+    }
+
+    /// <summary>Rebuilds a real variable from its index in this model.</summary>
+    public RealVar GetRealVarFromProtoIndex(int index) {
+      return new RealVar(model_, index);
+    }
+
+    /// <summary>Adds lb ≤ sum(coeffs[i] * vars[i]) ≤ ub using real bounds.</summary>
+    public Constraint AddRealLinearConstraint(INumericVariable[] vars, long[] coeffs, double lb,
+                                              double ub) {
+      return AddRealLinearConstraintInDomain(vars, coeffs, 0, lb, ub);
+    }
+
+    /// <summary>Restricts sum(coeffs[i] * vars[i]) + offset to sorted real lower/upper pairs.
+    /// An empty endpoint list encodes a false constraint. A nonzero offset uses a shared integer
+    /// variable fixed at one.</summary>
+    public Constraint AddRealLinearConstraintInDomain(INumericVariable[] vars, long[] coeffs,
+                                                      long offset, params double[] endpoints) {
+      if (vars.Length != coeffs.Length) {
+        throw new ArgumentException("Expected one coefficient per variable", nameof(coeffs));
+      }
+      var row = new LinearConstraintProto { RealDomain = RealDomain(endpoints) };
+      for (int i = 0; i < vars.Length; ++i) {
+        int index = vars[i].Index;
+        if (index < 0 || index >= model_.Variables.Count ||
+            !ReferenceEquals(vars[i].Proto, model_.Variables[index])) {
+          throw new ArgumentException("Variable does not belong to this model", nameof(vars));
+        }
+        row.Vars.Add(index);
+        row.Coeffs.Add(coeffs[i]);
+      }
+      // Encode the affine offset exactly, including integers beyond binary64's exact range.
+      if (offset != 0) {
+        row.Vars.Add(ConvertConstant(1));
+        row.Coeffs.Add(offset);
+      }
+      var ct = new Constraint(model_);
+      ct.Proto.Linear = row;
+      return ct;
+    }
+
+    private static RealDomainProto RealDomain(double[] endpoints) {
+      if ((endpoints.Length & 1) != 0) {
+        throw new ArgumentException("Expected lower/upper endpoint pairs", nameof(endpoints));
+      }
+      var domain = new RealDomainProto();
+      for (int i = 0; i < endpoints.Length; i += 2) {
+        double lo = endpoints[i];
+        double hi = endpoints[i + 1];
+        if (!(lo <= hi) || double.IsPositiveInfinity(lo) || double.IsNegativeInfinity(hi) ||
+            (i > 0 && lo <= endpoints[i - 1])) {
+          throw new ArgumentException("Expected sorted non-overlapping real intervals",
+                                      nameof(endpoints));
+        }
+        domain.Intervals.Add(lo);
+        domain.Intervals.Add(hi);
+      }
+      return domain;
+    }
+
     private long FillLinearConstraint(LinearExpr expr, out LinearConstraintProto linear) {
       var dict = var_value_map_;
       dict.Clear();

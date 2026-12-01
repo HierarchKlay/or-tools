@@ -26,8 +26,8 @@ struct ContinuousPresolveResult {
 };
 
 // Contracts integer and real variable domains of a validated mixed model.
-// Propagates active linear and lin_max constraints, keeping every constraint
-// and variable index. Mixed input currently supports satisfaction models.
+// Propagates active arithmetic and global constraints, keeping each constraint
+// and variable index. Objectives and search annotations are preserved.
 // Returns InvalidArgument for unsupported input schemas or invalid bounds. Uses
 // at most max_rounds passes; stopping early is safe even when bounds have not
 // reached a fixed point. No search is performed. When infeasible is true, model

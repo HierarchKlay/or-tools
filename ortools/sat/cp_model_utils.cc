@@ -28,6 +28,7 @@
 #include "absl/flags/flag.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
+#include "absl/numeric/int128.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -101,6 +102,19 @@ void SetToNegatedLinearExpression(const LinearExpressionProto& input_expr,
     output_negated_expr->add_coeffs(input_expr.coeffs(i));
   }
   output_negated_expr->set_offset(-input_expr.offset());
+}
+
+bool HasContinuousDomain(const CpModelProto& model) {
+  return model.objective().has_real_domain() ||
+         !model.solution_hint().real_vars().empty() ||
+         !model.solution_hint().real_values().empty() ||
+         absl::c_any_of(model.variables(),
+                        [](const IntegerVariableProto& var) {
+                          return var.has_real_domain();
+                        }) ||
+         absl::c_any_of(model.constraints(), [](const ConstraintProto& ct) {
+           return ct.has_linear() && ct.linear().has_real_domain();
+         });
 }
 
 IndexReferences GetReferencesUsedByConstraint(const ConstraintProto& ct) {
@@ -941,6 +955,11 @@ int GetSingleRefFromExpression(const LinearExpressionProto& expr) {
 void AddLinearExpressionToLinearConstraint(const LinearExpressionProto& expr,
                                            int64_t coefficient,
                                            LinearConstraintProto* linear) {
+  if (linear->has_real_domain()) {
+    CHECK(SafeAddLinearExpressionToLinearConstraint(expr, coefficient, linear))
+        << "An exact real-domain row shift and int64 coefficients are required";
+    return;
+  }
   for (int i = 0; i < expr.vars_size(); ++i) {
     linear->add_vars(expr.vars(i));
     linear->add_coeffs(expr.coeffs(i) * coefficient);
@@ -988,19 +1007,52 @@ void LiteralsToLinear(absl::Span<const int> literals, int64_t lb, int64_t ub,
 bool SafeAddLinearExpressionToLinearConstraint(
     const LinearExpressionProto& expr, int64_t coefficient,
     LinearConstraintProto* linear) {
+  if (expr.vars_size() != expr.coeffs_size()) return false;
+  const bool real = linear->has_real_domain();
+  std::vector<int64_t> coeffs;
+  coeffs.reserve(expr.vars_size());
+  for (const int64_t coeff : expr.coeffs()) {
+    const absl::int128 product = absl::int128(coeff) * coefficient;
+    if (product < kint64min || product > kint64max) return false;
+    const int64_t value = static_cast<int64_t>(product);
+    if (!real && AtMinOrMaxInt64(value)) return false;
+    coeffs.push_back(value);
+  }
+
+  if (real) {
+    // A row rewrite must preserve its *exact* RHS, including holes. Use an
+    // exact accumulator so coefficient*offset need not fit in int64 and no
+    // rounded endpoint can silently change the feasible set.
+    std::vector<double> shifted;
+    const auto& bounds = linear->real_domain().intervals();
+    shifted.reserve(bounds.size());
+    for (const double bound : bounds) {
+      if (std::isnan(bound)) return false;
+      if (std::isinf(bound)) {
+        shifted.push_back(bound);
+      } else {
+        TightSum sum;
+        sum.Add(bound).AddProd(-1, coefficient, expr.offset());
+        const auto [lo, hi] = sum.TightBounds();
+        if (lo != hi || !std::isfinite(lo)) return false;
+        shifted.push_back(lo);
+      }
+    }
+    linear->mutable_real_domain()->mutable_intervals()->Assign(shifted.begin(),
+                                                               shifted.end());
+  } else {
+    DCHECK(!linear->domain().empty());
+    const int64_t shift = CapProd(coefficient, expr.offset());
+    if (AtMinOrMaxInt64(shift)) return false;
+    Domain d = ReadDomainFromProto(*linear).AdditionWith(Domain(-shift));
+    if (d.IsEmpty() || AtMinOrMaxInt64(d.Min()) || AtMinOrMaxInt64(d.Max()))
+      return false;
+    FillDomainInProto(d, linear);
+  }
   for (int i = 0; i < expr.vars_size(); ++i) {
     linear->add_vars(expr.vars(i));
-    const int64_t prod = CapProd(expr.coeffs(i), coefficient);
-    if (AtMinOrMaxInt64(prod)) return false;
-    linear->add_coeffs(prod);
+    linear->add_coeffs(coeffs[i]);
   }
-  DCHECK(!linear->domain().empty());
-
-  const int64_t shift = CapProd(coefficient, expr.offset());
-  if (AtMinOrMaxInt64(shift)) return false;
-  Domain d = ReadDomainFromProto(*linear).AdditionWith(Domain(-shift));
-  if (AtMinOrMaxInt64(d.Min()) || AtMinOrMaxInt64(d.Max())) return false;
-  FillDomainInProto(d, linear);
   return true;
 }
 
@@ -1008,15 +1060,23 @@ bool LinearExpressionProtosAreEqual(const LinearExpressionProto& a,
                                     const LinearExpressionProto& b,
                                     int64_t b_scaling) {
   if (a.vars_size() != b.vars_size()) return false;
-  if (a.offset() != b.offset() * b_scaling) return false;
-  absl::flat_hash_map<int, int64_t> coeffs;
+  if (absl::int128(a.offset()) != absl::int128(b.offset()) * b_scaling)
+    return false;
+  // A protobuf has at most INT_MAX terms, so the unscaled sum of int64
+  // coefficients for each variable always fits in int128. Compare by exact
+  // division to avoid overflowing even when the scale is also INT64_MIN.
+  absl::flat_hash_map<int, std::pair<absl::int128, absl::int128>> coeffs;
   for (int i = 0; i < a.vars_size(); ++i) {
-    coeffs[a.vars(i)] += a.coeffs(i);
-    coeffs[b.vars(i)] += -b.coeffs(i) * b_scaling;
+    coeffs[a.vars(i)].first += a.coeffs(i);
+    coeffs[b.vars(i)].second += b.coeffs(i);
   }
-
-  for (const auto [var, coeff] : coeffs) {
-    if (coeff != 0) return false;
+  for (const auto& [var, sums] : coeffs) {
+    const auto& [left, right] = sums;
+    if (b_scaling >= kint32min && b_scaling <= kint32max) {
+      if (left != right * b_scaling) return false;
+    } else if (left % b_scaling != 0 || left / b_scaling != right) {
+      return false;
+    }
   }
   return true;
 }
@@ -1036,6 +1096,11 @@ uint64_t FingerprintModel(const CpModelProto& model, uint64_t seed) {
   uint64_t fp = seed;
   for (const IntegerVariableProto& var_proto : model.variables()) {
     fp = FingerprintRepeatedField(var_proto.domain(), fp);
+    if (var_proto.has_real_domain()) {
+      fp = FingerprintSingleField(IntegerVariableProto::kRealDomainFieldNumber,
+                                  fp);
+      fp = FingerprintRepeatedField(var_proto.real_domain().intervals(), fp);
+    }
   }
   for (const ConstraintProto& ct : model.constraints()) {
     if (!ct.enforcement_literal().empty()) {
@@ -1086,6 +1151,12 @@ uint64_t FingerprintModel(const CpModelProto& model, uint64_t seed) {
         fp = FingerprintRepeatedField(ct.linear().vars(), fp);
         fp = FingerprintRepeatedField(ct.linear().coeffs(), fp);
         fp = FingerprintRepeatedField(ct.linear().domain(), fp);
+        if (ct.linear().has_real_domain()) {
+          fp = FingerprintSingleField(
+              LinearConstraintProto::kRealDomainFieldNumber, fp);
+          fp = FingerprintRepeatedField(ct.linear().real_domain().intervals(),
+                                        fp);
+        }
         break;
       case ConstraintProto::ConstraintCase::kAllDiff:
         for (const LinearExpressionProto& expr : ct.all_diff().exprs()) {
@@ -1196,6 +1267,11 @@ uint64_t FingerprintModel(const CpModelProto& model, uint64_t seed) {
     fp = FingerprintSingleField(model.objective().offset(), fp);
     fp = FingerprintSingleField(model.objective().scaling_factor(), fp);
     fp = FingerprintRepeatedField(model.objective().domain(), fp);
+    if (model.objective().has_real_domain()) {
+      fp = FingerprintSingleField(CpObjectiveProto::kRealDomainFieldNumber, fp);
+      fp = FingerprintRepeatedField(model.objective().real_domain().intervals(),
+                                    fp);
+    }
   } else if (model.has_floating_point_objective()) {
     fp = FingerprintRepeatedField(model.floating_point_objective().vars(), fp);
     fp =
@@ -1208,6 +1284,13 @@ uint64_t FingerprintModel(const CpModelProto& model, uint64_t seed) {
   if (model.has_solution_hint()) {
     fp = FingerprintRepeatedField(model.solution_hint().vars(), fp);
     fp = FingerprintRepeatedField(model.solution_hint().values(), fp);
+    const auto& hint = model.solution_hint();
+    if (!hint.real_vars().empty() || !hint.real_values().empty()) {
+      fp = FingerprintSingleField(
+          PartialVariableAssignment::kRealVarsFieldNumber, fp);
+      fp = FingerprintRepeatedField(hint.real_vars(), fp);
+      fp = FingerprintRepeatedField(hint.real_values(), fp);
+    }
   }
 
   // TODO(user): Should we fingerprint decision strategies?

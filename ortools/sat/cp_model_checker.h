@@ -41,10 +41,10 @@ namespace sat {
 std::string ValidateCpModel(const CpModelProto& model,
                             bool after_presolve = false);
 
-// Validates a model for the experimental continuous-presolve entry point.
-// Real variables may appear in linear rows with a real RHS and in lin_max
-// expressions. Boolean literals always require integer variables. Objectives,
-// hints, symmetry and search strategies are unsupported in mixed models.
+// Validates the mathematical roles and indices in a mixed presolve model.
+// Boolean literals, element indices, automaton symbols, inverse operands,
+// integer division and modulo retain their discrete types. Objectives, hints
+// and search metadata can be retained even when no search is requested.
 std::string ValidateMixedCpModel(const CpModelProto& model);
 
 // Some validation (in particular the floating point objective) requires reading

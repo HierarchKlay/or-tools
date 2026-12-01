@@ -26,6 +26,117 @@ from ortools.sat.python import cp_model
 from ortools.sat.python import cp_model_helper as cmh
 
 
+class ContinuousPresolveTest(absltest.TestCase):
+    def test_real_union_and_exact_integer_membership(self):
+        d = cp_model.Domain.from_real_intervals([(2, 3), (0.25, 1)])
+        self.assertTrue(d.is_real())
+        self.assertEqual(d.flattened_intervals(), [0.25, 1.0, 2.0, 3.0])
+        self.assertTrue(d.contains(0.5))
+        self.assertFalse(d.contains(1.5))
+        self.assertEqual(d.min(), 0.25)
+        self.assertEqual(
+            d.union_with(cp_model.Domain(4, 4)).flattened_intervals(),
+            [0.25, 1.0, 2.0, 3.0, 4.0, 4.0],
+        )
+        with self.assertRaises(ValueError):
+            cp_model.Domain.from_real_intervals([(2**53 + 1, 2**54)])
+        with self.assertRaises(TypeError):
+            d.values()
+
+    def test_presolve_through_native_solver(self):
+        m = cp_model.CpModel()
+        x = m.new_real_var_from_domain(
+            cp_model.Domain.from_real_intervals([(0, 1), (2, 3)]), "x"
+        )
+        z = m.new_int_var(0, 1, "z")
+        m.add(2 * x + z == 0.5)
+        m.add_hint(x, 0.25)
+        self.assertEqual(m.validate(), "")
+        self.assertIsInstance(
+            m.get_real_var_from_proto_index(x.index), cp_model.RealVar
+        )
+        with self.assertRaises(TypeError):
+            m.get_int_var_from_proto_index(x.index)
+        solver = cp_model.CpSolver()
+        response = solver.presolve(m)
+        self.assertEqual(response.status, cp_model.UNKNOWN, response.solution_info)
+        self.assertEqual(
+            list(response.tightened_variables[x.index].real_domain.intervals),
+            [0.25, 0.25],
+        )
+        self.assertEqual(list(response.tightened_variables[z.index].domain), [0, 0])
+        self.assertFalse(solver.parameters.stop_after_presolve)
+        self.assertEqual(solver.solve(m), cp_model.MODEL_INVALID)
+        self.assertEqual(x.domain.flattened_intervals(), [0.0, 1.0, 2.0, 3.0])
+
+    def test_strict_disequality_and_guard(self):
+        m = cp_model.CpModel()
+        x = m.new_real_var(0, 1, "x")
+        b = m.new_bool_var("b")
+        m.add(x < 1).only_enforce_if(b)
+        m.add(x != 0.75)
+        m.add(x >= 0.25)
+        self.assertEqual((x >= 0.25).bounds.flattened_intervals(), [0.25, float("inf")])
+        with self.assertRaises(ValueError):
+            _ = (x < 0.25).bounds
+        self.assertEqual(m.validate(), "")
+        self.assertTrue(m.proto.constraints[0].has_lin_max())
+        self.assertTrue(m.proto.constraints[1].has_all_diff())
+        self.assertEqual(list(m.proto.constraints[1].enforcement_literal), [b.index])
+        self.assertTrue(m.proto.constraints[2].has_all_diff())
+        with self.assertRaises(TypeError):
+            m.add(x >= 0).only_enforce_if(x)
+        with self.assertRaises(TypeError):
+            m.add_linear_expression_in_domain(x, cp_model.Domain(0, 1))
+
+    def test_real_objective_domain_and_clone(self):
+        m = cp_model.CpModel()
+        x = m.new_real_var(-1.0, 1.0, "x")
+        m.minimize(x)
+        m.set_objective_domain(cp_model.Domain.from_real_intervals([(0.5, 0.5)]))
+        self.assertEqual(m.validate(), "")
+        clone = m.clone()
+        self.assertEqual(list(clone.proto.objective.real_domain.intervals), [0.5, 0.5])
+        self.assertIsInstance(
+            clone.get_real_var_from_proto_index(x.index), cp_model.RealVar
+        )
+        result = cp_model.CpSolver().presolve(clone)
+        self.assertEqual(result.status, cp_model.UNKNOWN)
+        self.assertEqual(
+            list(result.tightened_variables[x.index].real_domain.intervals), [0.5, 0.5]
+        )
+        m.set_objective_domain(cp_model.Domain.empty())
+        self.assertEqual(cp_model.CpSolver().presolve(m).status, cp_model.INFEASIBLE)
+        m.clear_objective_domain()
+        self.assertFalse(m.proto.objective.has_real_domain())
+        with self.assertRaises(TypeError):
+            m.set_objective_domain(cp_model.Domain(0, 1))
+
+    def test_comparisons_at_integer_sentinels(self):
+        m = cp_model.CpModel()
+        x = m.new_real_var_from_domain(cp_model.Domain.all_reals(), "x")
+        m.add(x == cp_model.INT_MAX)
+        self.assertEqual(list(m.proto.constraints[0].linear.real_domain.intervals), [0.0, 0.0])
+        self.assertIn(cp_model.INT_MAX, list(m.proto.constraints[0].linear.coeffs))
+        m.add(x >= cp_model.INT_MAX)
+        m.add(x > cp_model.INT_MAX)
+        m.add(x <= cp_model.INT_MIN)
+        m.add(x < cp_model.INT_MIN)
+        self.assertEqual(m.validate(), "")
+
+    def test_explicit_real_rhs_keeps_large_integer_values(self):
+        m = cp_model.CpModel()
+        x = m.new_real_var(0, 1, "x")
+        z = m.new_int_var(2**53 + 1, 2**53 + 1, "z")
+        m.add_real_linear_constraint(x - z, -(2**53), -(2**53))
+        self.assertEqual(list(z.proto.domain), [2**53 + 1] * 2)
+        result = cp_model.CpSolver().presolve(m)
+        self.assertEqual(result.status, cp_model.UNKNOWN)
+        bounds = list(result.tightened_variables[x.index].real_domain.intervals)
+        self.assertLessEqual(bounds[0], 1)
+        self.assertGreaterEqual(bounds[-1], 1)
+
+
 class SolutionCounter(cp_model.CpSolverSolutionCallback):
     """Count solutions."""
 

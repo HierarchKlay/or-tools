@@ -13,14 +13,18 @@
 
 #include "ortools/sat/cp_model.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <ostream>
 #include <string>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
+#include "absl/numeric/int128.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -123,12 +127,7 @@ IntVar::IntVar(const BoolVar& var) {
 }
 
 BoolVar IntVar::ToBoolVar() const {
-  if (builder_ != nullptr) {
-    const IntegerVariableProto& proto = builder_->Proto().variables(index_);
-    DCHECK_EQ(2, proto.domain_size());
-    DCHECK_GE(proto.domain(0), 0);
-    DCHECK_LE(proto.domain(1), 1);
-  }
+  if (builder_ != nullptr) return builder_->GetBoolVarFromProtoIndex(index_);
   return BoolVar(index_, builder_);
 }
 
@@ -145,13 +144,39 @@ std::string IntVar::Name() const {
 }
 
 ::operations_research::Domain IntVar::Domain() const {
-  if (builder_ == nullptr) return Domain();
+  if (builder_ == nullptr) return ::operations_research::Domain();
   return ReadDomainFromProto(builder_->Proto().variables(index_));
 }
 
 std::string IntVar::DebugString() const {
   if (builder_ == nullptr) return "null";
   return VarDebugString(builder_->Proto(), index_);
+}
+
+RealVar RealVar::WithName(absl::string_view name) {
+  CHECK(builder_ != nullptr);
+  builder_->MutableProto()->mutable_variables(index_)->set_name(name);
+  return *this;
+}
+
+std::string RealVar::Name() const {
+  return builder_ == nullptr ? "null"
+                             : builder_->Proto().variables(index_).name();
+}
+
+::operations_research::Domain RealVar::Domain() const {
+  if (builder_ == nullptr)
+    return ::operations_research::Domain::FromRealIntervals({});
+  return ReadDomainFromProto(builder_->Proto().variables(index_));
+}
+
+std::string RealVar::DebugString() const {
+  return builder_ == nullptr ? "null"
+                             : VarDebugString(builder_->Proto(), index_);
+}
+
+std::ostream& operator<<(std::ostream& os, const RealVar& var) {
+  return os << var.DebugString();
 }
 
 // TODO(user): unfortunately, we need this indirection to get a DebugString()
@@ -161,6 +186,12 @@ std::string VarDebugString(const CpModelProto& proto, int index) {
 
   // Special case for constant variables without names.
   const IntegerVariableProto& var_proto = proto.variables(index);
+  if (var_proto.has_real_domain()) {
+    const std::string name =
+        var_proto.name().empty() ? absl::StrCat("V", index) : var_proto.name();
+    return absl::StrCat(name, "(", ReadDomainFromProto(var_proto).ToString(),
+                        ")");
+  }
   if (var_proto.name().empty() && var_proto.domain_size() == 2 &&
       var_proto.domain(0) == var_proto.domain(1)) {
     absl::StrAppend(&output, var_proto.domain(0));
@@ -209,6 +240,12 @@ LinearExpr::LinearExpr(IntVar var) {
   coefficients_.push_back(1);
 }
 
+LinearExpr::LinearExpr(RealVar var) {
+  DCHECK_GE(var.index(), 0);
+  variables_.push_back(var.index());
+  coefficients_.push_back(1);
+}
+
 LinearExpr::LinearExpr(int64_t constant) { constant_ = constant; }
 
 LinearExpr LinearExpr::FromProto(const LinearExpressionProto& expr_proto) {
@@ -228,6 +265,14 @@ LinearExpr LinearExpr::Sum(absl::Span<const IntVar> vars) {
   return result;
 }
 
+LinearExpr LinearExpr::Sum(absl::Span<const RealVar> vars) {
+  LinearExpr result;
+  for (const RealVar& var : vars) {
+    result += var;
+  }
+  return result;
+}
+
 LinearExpr LinearExpr::Sum(absl::Span<const BoolVar> vars) {
   LinearExpr result;
   for (const BoolVar& var : vars) {
@@ -237,6 +282,16 @@ LinearExpr LinearExpr::Sum(absl::Span<const BoolVar> vars) {
 }
 
 LinearExpr LinearExpr::WeightedSum(absl::Span<const IntVar> vars,
+                                   absl::Span<const int64_t> coeffs) {
+  CHECK_EQ(vars.size(), coeffs.size());
+  LinearExpr result;
+  for (int i = 0; i < vars.size(); ++i) {
+    result += vars[i] * coeffs[i];
+  }
+  return result;
+}
+
+LinearExpr LinearExpr::WeightedSum(absl::Span<const RealVar> vars,
                                    absl::Span<const int64_t> coeffs) {
   CHECK_EQ(vars.size(), coeffs.size());
   LinearExpr result;
@@ -262,14 +317,43 @@ LinearExpr LinearExpr::Term(IntVar var, int64_t coefficient) {
   return result;
 }
 
+LinearExpr LinearExpr::Term(RealVar var, int64_t coefficient) {
+  LinearExpr result;
+  result += var * coefficient;
+  return result;
+}
+
 LinearExpr LinearExpr::Term(BoolVar var, int64_t coefficient) {
   LinearExpr result;
   result += var * coefficient;
   return result;
 }
 
+namespace {
+int64_t CheckedExprValue(absl::int128 value) {
+  CHECK(value >= kint64min && value <= kint64max)
+      << "LinearExpr coefficient or offset exceeds int64";
+  return static_cast<int64_t>(value);
+}
+
+// All linear proto representations store int64 coefficients. Write +2^63
+// exactly as INT64_MAX + 1 on two occurrences of the same variable.
+template <typename Proto>
+void AppendNegatedTerm(int var, int64_t coeff, Proto* proto) {
+  proto->add_vars(var);
+  if (coeff == kint64min) {
+    proto->add_coeffs(kint64max);
+    proto->add_vars(var);
+    proto->add_coeffs(1);
+  } else {
+    proto->add_coeffs(-coeff);
+  }
+}
+}  // namespace
+
 LinearExpr& LinearExpr::operator+=(const LinearExpr& other) {
-  constant_ += other.constant_;
+  if (&other == this) return *this += LinearExpr(other);
+  constant_ = CheckedExprValue(absl::int128(constant_) + other.constant_);
   variables_.insert(variables_.end(), other.variables_.begin(),
                     other.variables_.end());
   coefficients_.insert(coefficients_.end(), other.coefficients_.begin(),
@@ -278,18 +362,21 @@ LinearExpr& LinearExpr::operator+=(const LinearExpr& other) {
 }
 
 LinearExpr& LinearExpr::operator-=(const LinearExpr& other) {
-  constant_ -= other.constant_;
+  if (&other == this) return *this -= LinearExpr(other);
+  constant_ = CheckedExprValue(absl::int128(constant_) - other.constant_);
   variables_.insert(variables_.end(), other.variables_.begin(),
                     other.variables_.end());
   for (const int64_t coeff : other.coefficients_) {
-    coefficients_.push_back(-coeff);
+    coefficients_.push_back(CheckedExprValue(-absl::int128(coeff)));
   }
   return *this;
 }
 
 LinearExpr& LinearExpr::operator*=(int64_t factor) {
-  constant_ *= factor;
-  for (int64_t& coeff : coefficients_) coeff *= factor;
+  constant_ = CheckedExprValue(absl::int128(constant_) * factor);
+  for (int64_t& coeff : coefficients_) {
+    coeff = CheckedExprValue(absl::int128(coeff) * factor);
+  }
   return *this;
 }
 
@@ -315,7 +402,9 @@ std::string LinearExpr::DebugString(const CpModelProto* proto) const {
     } else if (coeff == -1) {
       absl::StrAppend(&result, " - ", var_string);
     } else if (coeff < 0) {
-      absl::StrAppend(&result, " - ", -coeff, " * ", var_string);
+      absl::StrAppend(&result, " - ",
+                      uint64_t{0} - static_cast<uint64_t>(coeff), " * ",
+                      var_string);
     }
   }
 
@@ -325,7 +414,8 @@ std::string LinearExpr::DebugString(const CpModelProto* proto) const {
     } else if (constant_ > 0) {
       absl::StrAppend(&result, " + ", constant_);
     } else {
-      absl::StrAppend(&result, " - ", -constant_);
+      absl::StrAppend(&result, " - ",
+                      uint64_t{0} - static_cast<uint64_t>(constant_));
     }
   }
   return result;
@@ -342,11 +432,21 @@ DoubleLinearExpr::DoubleLinearExpr(BoolVar var) { AddTerm(var, 1); }
 
 DoubleLinearExpr::DoubleLinearExpr(IntVar var) { AddTerm(var, 1); }
 
+DoubleLinearExpr::DoubleLinearExpr(RealVar var) { AddTerm(var, 1); }
+
 DoubleLinearExpr::DoubleLinearExpr(double constant) { constant_ = constant; }
 
 DoubleLinearExpr DoubleLinearExpr::Sum(absl::Span<const IntVar> vars) {
   DoubleLinearExpr result;
   for (const IntVar& var : vars) {
+    result.AddTerm(var, 1.0);
+  }
+  return result;
+}
+
+DoubleLinearExpr DoubleLinearExpr::Sum(absl::Span<const RealVar> vars) {
+  DoubleLinearExpr result;
+  for (const RealVar& var : vars) {
     result.AddTerm(var, 1.0);
   }
   return result;
@@ -362,6 +462,16 @@ DoubleLinearExpr DoubleLinearExpr::Sum(absl::Span<const BoolVar> vars) {
 
 DoubleLinearExpr DoubleLinearExpr::WeightedSum(
     absl::Span<const IntVar> vars, absl::Span<const double> coeffs) {
+  CHECK_EQ(vars.size(), coeffs.size());
+  DoubleLinearExpr result;
+  for (int i = 0; i < vars.size(); ++i) {
+    result.AddTerm(vars[i], coeffs[i]);
+  }
+  return result;
+}
+
+DoubleLinearExpr DoubleLinearExpr::WeightedSum(
+    absl::Span<const RealVar> vars, absl::Span<const double> coeffs) {
   CHECK_EQ(vars.size(), coeffs.size());
   DoubleLinearExpr result;
   for (int i = 0; i < vars.size(); ++i) {
@@ -390,12 +500,18 @@ DoubleLinearExpr& DoubleLinearExpr::operator+=(IntVar var) {
   return *this;
 }
 
+DoubleLinearExpr& DoubleLinearExpr::operator+=(RealVar var) {
+  AddTerm(var, 1);
+  return *this;
+}
+
 DoubleLinearExpr& DoubleLinearExpr::operator+=(BoolVar var) {
   AddTerm(var, 1);
   return *this;
 }
 
 DoubleLinearExpr& DoubleLinearExpr::operator+=(const DoubleLinearExpr& expr) {
+  if (&expr == this) return *this += DoubleLinearExpr(expr);
   constant_ += expr.constant_;
   variables_.insert(variables_.end(), expr.variables_.begin(),
                     expr.variables_.end());
@@ -405,6 +521,12 @@ DoubleLinearExpr& DoubleLinearExpr::operator+=(const DoubleLinearExpr& expr) {
 }
 
 DoubleLinearExpr& DoubleLinearExpr::AddTerm(IntVar var, double coeff) {
+  variables_.push_back(var.index());
+  coefficients_.push_back(coeff);
+  return *this;
+}
+
+DoubleLinearExpr& DoubleLinearExpr::AddTerm(RealVar var, double coeff) {
   variables_.push_back(var.index());
   coefficients_.push_back(coeff);
   return *this;
@@ -446,7 +568,13 @@ DoubleLinearExpr& DoubleLinearExpr::operator-=(IntVar var) {
   return *this;
 }
 
+DoubleLinearExpr& DoubleLinearExpr::operator-=(RealVar var) {
+  AddTerm(var, -1.0);
+  return *this;
+}
+
 DoubleLinearExpr& DoubleLinearExpr::operator-=(const DoubleLinearExpr& expr) {
+  if (&expr == this) return *this -= DoubleLinearExpr(expr);
   constant_ -= expr.constant_;
   variables_.insert(variables_.end(), expr.variables_.begin(),
                     expr.variables_.end());
@@ -631,21 +759,27 @@ ReservoirConstraint::ReservoirConstraint(ConstraintProto* proto,
 
 ReservoirConstraint& ReservoirConstraint::AddEvent(LinearExpr time,
                                                    int64_t level_change) {
-  *proto_->mutable_reservoir()->add_time_exprs() =
-      builder_->LinearExprToProto(time);
-  proto_->mutable_reservoir()->add_level_changes()->set_offset(level_change);
-  proto_->mutable_reservoir()->add_active_literals(
-      builder_->IndexFromConstant(1));
-  return *this;
+  return AddEvent(std::move(time), LinearExpr(level_change));
+}
+
+ReservoirConstraint& ReservoirConstraint::AddEvent(LinearExpr time,
+                                                   LinearExpr level_change) {
+  return AddOptionalEvent(std::move(time), std::move(level_change),
+                          builder_->TrueVar());
 }
 
 ReservoirConstraint& ReservoirConstraint::AddOptionalEvent(LinearExpr time,
                                                            int64_t level_change,
                                                            BoolVar is_active) {
-  *proto_->mutable_reservoir()->add_time_exprs() =
-      builder_->LinearExprToProto(time);
-  proto_->mutable_reservoir()->add_level_changes()->set_offset(level_change);
-  proto_->mutable_reservoir()->add_active_literals(is_active.index());
+  return AddOptionalEvent(std::move(time), LinearExpr(level_change), is_active);
+}
+
+ReservoirConstraint& ReservoirConstraint::AddOptionalEvent(
+    LinearExpr time, LinearExpr level_change, BoolVar is_active) {
+  auto* reservoir = proto_->mutable_reservoir();
+  *reservoir->add_time_exprs() = builder_->LinearExprToProto(time);
+  *reservoir->add_level_changes() = builder_->LinearExprToProto(level_change);
+  reservoir->add_active_literals(is_active.index());
   return *this;
 }
 
@@ -790,13 +924,26 @@ int CpModelBuilder::GetOrCreateIntegerView(int bool_index) {
 }
 
 IntVar CpModelBuilder::NewIntVar(const Domain& domain) {
+  CHECK(!domain.IsReal()) << "Use NewRealVar() for a real domain";
   const int index = cp_model_.variables_size();
-  IntegerVariableProto* const var_proto = cp_model_.add_variables();
-  for (const auto& interval : domain) {
-    var_proto->add_domain(interval.start);
-    var_proto->add_domain(interval.end);
-  }
+  FillDomainInProto(domain, cp_model_.add_variables());
   return IntVar(index, this);
+}
+
+RealVar CpModelBuilder::NewRealVar(const Domain& domain) {
+  CHECK(domain.IsReal() && !domain.IsEmpty())
+      << "Expected a nonempty real domain";
+  const int index = cp_model_.variables_size();
+  FillDomainInProto(domain, cp_model_.add_variables());
+  return RealVar(index, this);
+}
+
+RealVar CpModelBuilder::NewRealVar(double lower, double upper) {
+  return NewRealVar(Domain::FromRealIntervals({{lower, upper}}));
+}
+
+RealVar CpModelBuilder::NewRealConstant(double value) {
+  return NewRealVar(value, value);
 }
 
 BoolVar CpModelBuilder::NewBoolVar() {
@@ -833,13 +980,32 @@ IntervalVar CpModelBuilder::NewIntervalVar(const LinearExpr& start,
 
 IntervalVar CpModelBuilder::NewFixedSizeIntervalVar(const LinearExpr& start,
                                                     int64_t size) {
+  return NewIntegerFixedSizeInterval(start, size, nullptr);
+}
+
+IntervalVar CpModelBuilder::NewIntegerFixedSizeInterval(
+    const LinearExpr& start, int64_t size, const BoolVar* presence) {
+  const absl::int128 offset = absl::int128(start.constant()) + size;
+  if (offset > kint64max || offset < kint64min) {
+    CHECK(HasRealTerm(start)) << "Integer interval end offset exceeds int64";
+    const RealVar end = NewRealVar();
+    // Keep the two integer offsets in separate expressions. Forming
+    // start + size as one LinearExpr would overflow its int64 offset.
+    LinearExpr endpoint = start;
+    endpoint += LinearExpr::Term(NewConstant(1), size);
+    AddEquality(end, endpoint);
+    return presence == nullptr
+               ? NewIntervalVar(start, size, end)
+               : NewOptionalIntervalVar(start, size, end, *presence);
+  }
   const int index = cp_model_.constraints_size();
   ConstraintProto* const ct = cp_model_.add_constraints();
+  if (presence != nullptr) ct->add_enforcement_literal(presence->index());
   IntervalConstraintProto* const interval = ct->mutable_interval();
   *interval->mutable_start() = LinearExprToProto(start);
   interval->mutable_size()->set_offset(size);
   *interval->mutable_end() = LinearExprToProto(start);
-  interval->mutable_end()->set_offset(interval->end().offset() + size);
+  interval->mutable_end()->set_offset(static_cast<int64_t>(offset));
   return IntervalVar(index, this);
 }
 
@@ -859,15 +1025,26 @@ IntervalVar CpModelBuilder::NewOptionalIntervalVar(const LinearExpr& start,
 
 IntervalVar CpModelBuilder::NewOptionalFixedSizeIntervalVar(
     const LinearExpr& start, int64_t size, BoolVar presence) {
-  const int index = cp_model_.constraints_size();
-  ConstraintProto* const ct = cp_model_.add_constraints();
-  ct->add_enforcement_literal(presence.index());
-  IntervalConstraintProto* const interval = ct->mutable_interval();
-  *interval->mutable_start() = LinearExprToProto(start);
-  interval->mutable_size()->set_offset(size);
-  *interval->mutable_end() = LinearExprToProto(start);
-  interval->mutable_end()->set_offset(interval->end().offset() + size);
-  return IntervalVar(index, this);
+  return NewIntegerFixedSizeInterval(start, size, &presence);
+}
+
+IntervalVar CpModelBuilder::NewRealFixedSizeInterval(const LinearExpr& start,
+                                                     double size,
+                                                     const BoolVar* presence) {
+  const RealVar duration = NewRealConstant(size);
+  const RealVar end = NewRealVar();
+  // Interval endpoints must be affine. Keep the auxiliary endpoint defined
+  // even when the optional interval is absent.
+  AddEquality(end, start + duration);
+  return presence == nullptr
+             ? NewIntervalVar(start, duration, end)
+             : NewOptionalIntervalVar(start, duration, end, *presence);
+}
+
+void CpModelBuilder::FixVariable(RealVar var, double value) {
+  CHECK(var.builder_ == this);
+  FillDomainInProto(Domain::FromRealIntervals({{value, value}}),
+                    cp_model_.mutable_variables(var.index()));
 }
 
 void CpModelBuilder::FixVariable(IntVar var, int64_t value) {
@@ -939,6 +1116,89 @@ BoolXorConstraint CpModelBuilder::AddBoolXor(
   return BoolXorConstraint(proto);
 }
 
+Constraint CpModelBuilder::AddScalarBound(const LinearExpr& expr, double bound,
+                                          bool lower, bool upper) {
+  CHECK(!std::isnan(bound));
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  if ((lower && bound == inf) || (upper && bound == -inf)) {
+    return AddLinearConstraint(expr, Domain::FromRealIntervals({}));
+  }
+  return AddLinearConstraint(
+      expr,
+      Domain::FromRealIntervals({{lower ? bound : -inf, upper ? bound : inf}}));
+}
+
+LinearExpr CpModelBuilder::IntegerValueInDomain(const Domain& domain) {
+  const int64_t lo = domain.Min();
+  const int64_t hi = domain.Max();
+  constexpr int64_t limit = kint64max / 2;
+  if (lo >= -limit && hi <= limit &&
+      std::max<int64_t>(0, hi) - std::min<int64_t>(0, lo) <= limit) {
+    return NewIntVar(domain);
+  }
+
+  // CP-SAT restricts integer variable bounds and span to avoid overflow.
+  // Two bounded integer digits represent the complete int64 lattice exactly.
+  constexpr int64_t base = int64_t{1} << 32;
+  const IntVar high = NewIntVar(Domain(-base / 2, base / 2 - 1));
+  const IntVar low = NewIntVar(Domain(0, base - 1));
+  const RealVar value = NewRealVar();
+  AddEquality(value, base * high + low);
+  std::vector<BoolVar> selectors;
+  for (const auto& interval : domain) {
+    const BoolVar selected =
+        domain.NumIntervals() == 1 ? TrueVar() : NewBoolVar();
+    if (interval.start != kint64min) {
+      AddGreaterOrEqual(value, interval.start).OnlyEnforceIf(selected);
+    }
+    if (interval.end != kint64max) {
+      AddLessOrEqual(value, interval.end).OnlyEnforceIf(selected);
+    }
+    if (domain.NumIntervals() > 1) selectors.push_back(selected);
+  }
+  if (!selectors.empty()) AddExactlyOne(selectors);
+  return value;
+}
+
+bool CpModelBuilder::HasRealTerm(const LinearExpr& expr) const {
+  for (const int i : expr.variables()) {
+    if (i >= 0 && i < cp_model_.variables_size() &&
+        cp_model_.variables(i).has_real_domain())
+      return true;
+  }
+  return false;
+}
+
+Constraint CpModelBuilder::AddRealComparison(const LinearExpr& left,
+                                             const LinearExpr& right,
+                                             double lower, double upper) {
+  ConstraintProto* ct = cp_model_.add_constraints();
+  auto* row = ct->mutable_linear();
+  FillLinearTerms(left, right, row);
+  // The symbolic offsets are int64. Move small values to the RHS exactly.
+  // Keep larger offsets as integer coefficients of fixed variables to avoid
+  // losing a feasible point during binary64 conversion or int64 subtraction.
+  constexpr int64_t kLimit = int64_t{1} << 52;
+  if (left.constant() >= -kLimit && left.constant() <= kLimit &&
+      right.constant() >= -kLimit && right.constant() <= kLimit) {
+    const double shift =
+        static_cast<double>(right.constant() - left.constant());
+    lower += shift;
+    upper += shift;
+  } else {
+    if (left.constant() != 0) {
+      row->add_vars(IndexFromConstant(1));
+      row->add_coeffs(left.constant());
+    }
+    if (right.constant() != 0) {
+      row->add_vars(IndexFromConstant(-1));
+      row->add_coeffs(right.constant());
+    }
+  }
+  FillDomainInProto(Domain::FromRealIntervals({{lower, upper}}), row);
+  return Constraint(ct);
+}
+
 void CpModelBuilder::FillLinearTerms(const LinearExpr& left,
                                      const LinearExpr& right,
                                      LinearConstraintProto* proto) {
@@ -948,16 +1208,16 @@ void CpModelBuilder::FillLinearTerms(const LinearExpr& left,
   for (const int64_t coeff : left.coefficients()) {
     proto->add_coeffs(coeff);
   }
-  for (const int x : right.variables()) {
-    proto->add_vars(x);
-  }
-  for (const int64_t coeff : right.coefficients()) {
-    proto->add_coeffs(-coeff);
+  for (int i = 0; i < right.variables().size(); ++i) {
+    AppendNegatedTerm(right.variables()[i], right.coefficients()[i], proto);
   }
 }
 
 Constraint CpModelBuilder::AddEquality(const LinearExpr& left,
                                        const LinearExpr& right) {
+  if (HasRealTerm(left) || HasRealTerm(right)) {
+    return AddRealComparison(left, right, 0.0, 0.0);
+  }
   ConstraintProto* const proto = cp_model_.add_constraints();
   FillLinearTerms(left, right, proto->mutable_linear());
   const int64_t rhs = right.constant() - left.constant();
@@ -968,6 +1228,10 @@ Constraint CpModelBuilder::AddEquality(const LinearExpr& left,
 
 Constraint CpModelBuilder::AddGreaterOrEqual(const LinearExpr& left,
                                              const LinearExpr& right) {
+  if (HasRealTerm(left) || HasRealTerm(right)) {
+    return AddRealComparison(left, right, 0.0,
+                             std::numeric_limits<double>::infinity());
+  }
   ConstraintProto* const proto = cp_model_.add_constraints();
   FillLinearTerms(left, right, proto->mutable_linear());
   const int64_t rhs = right.constant() - left.constant();
@@ -978,6 +1242,10 @@ Constraint CpModelBuilder::AddGreaterOrEqual(const LinearExpr& left,
 
 Constraint CpModelBuilder::AddLessOrEqual(const LinearExpr& left,
                                           const LinearExpr& right) {
+  if (HasRealTerm(left) || HasRealTerm(right)) {
+    return AddRealComparison(left, right,
+                             -std::numeric_limits<double>::infinity(), 0.0);
+  }
   ConstraintProto* const proto = cp_model_.add_constraints();
   FillLinearTerms(left, right, proto->mutable_linear());
   const int64_t rhs = right.constant() - left.constant();
@@ -988,6 +1256,13 @@ Constraint CpModelBuilder::AddLessOrEqual(const LinearExpr& left,
 
 Constraint CpModelBuilder::AddGreaterThan(const LinearExpr& left,
                                           const LinearExpr& right) {
+  if (HasRealTerm(left) || HasRealTerm(right)) {
+    // max(left,right) differs from right exactly when left > right.
+    // The auxiliary definition stays valid for either enforcement value.
+    const RealVar maximum = NewRealVar();
+    AddMaxEquality(maximum, {left, right});
+    return AddAllDifferent({maximum, right});
+  }
   ConstraintProto* const proto = cp_model_.add_constraints();
   FillLinearTerms(left, right, proto->mutable_linear());
   const int64_t rhs = right.constant() - left.constant();
@@ -998,6 +1273,9 @@ Constraint CpModelBuilder::AddGreaterThan(const LinearExpr& left,
 
 Constraint CpModelBuilder::AddLessThan(const LinearExpr& left,
                                        const LinearExpr& right) {
+  if (HasRealTerm(left) || HasRealTerm(right)) {
+    return AddGreaterThan(right, left);
+  }
   ConstraintProto* const proto = cp_model_.add_constraints();
   FillLinearTerms(left, right, proto->mutable_linear());
   const int64_t rhs = right.constant() - left.constant();
@@ -1008,6 +1286,27 @@ Constraint CpModelBuilder::AddLessThan(const LinearExpr& left,
 
 Constraint CpModelBuilder::AddLinearConstraint(const LinearExpr& expr,
                                                const Domain& domain) {
+  if (!domain.IsReal() && HasRealTerm(expr) && !domain.IsEmpty()) {
+    // An explicit integer Domain restricts the activity to lattice points,
+    // including for x in [0,1] over the reals. Channel it to an integer.
+    if (domain.IsFixed()) return AddEquality(expr, domain.FixedValue());
+    return AddEquality(expr, IntegerValueInDomain(domain));
+  }
+  if (domain.IsReal() || HasRealTerm(expr)) {
+    ConstraintProto* ct = cp_model_.add_constraints();
+    auto* row = ct->mutable_linear();
+    FillLinearTerms(expr, LinearExpr(), row);
+    if (expr.constant() != 0) {
+      row->add_vars(IndexFromConstant(1));
+      row->add_coeffs(expr.constant());
+    }
+    if (domain.IsReal()) {
+      FillDomainInProto(domain, row);
+    } else {
+      row->mutable_real_domain();  // Present, empty real union.
+    }
+    return Constraint(ct);
+  }
   ConstraintProto* const proto = cp_model_.add_constraints();
   for (const int x : expr.variables()) {
     proto->mutable_linear()->add_vars(x);
@@ -1025,6 +1324,9 @@ Constraint CpModelBuilder::AddLinearConstraint(const LinearExpr& expr,
 
 Constraint CpModelBuilder::AddNotEqual(const LinearExpr& left,
                                        const LinearExpr& right) {
+  if (HasRealTerm(left) || HasRealTerm(right)) {
+    return AddAllDifferent({left, right});
+  }
   ConstraintProto* const proto = cp_model_.add_constraints();
   FillLinearTerms(left, right, proto->mutable_linear());
   const int64_t rhs = right.constant() - left.constant();
@@ -1033,6 +1335,16 @@ Constraint CpModelBuilder::AddNotEqual(const LinearExpr& left,
   proto->mutable_linear()->add_domain(rhs + 1);
   proto->mutable_linear()->add_domain(kint64max);
   return Constraint(proto);
+}
+
+namespace {
+std::vector<LinearExpr> Expressions(absl::Span<const RealVar> vars) {
+  return std::vector<LinearExpr>(vars.begin(), vars.end());
+}
+}  // namespace
+
+Constraint CpModelBuilder::AddAllDifferent(absl::Span<const RealVar> vars) {
+  return AddAllDifferent(Expressions(vars));
 }
 
 Constraint CpModelBuilder::AddAllDifferent(absl::Span<const IntVar> vars) {
@@ -1060,6 +1372,11 @@ Constraint CpModelBuilder::AddAllDifferent(
     *proto->mutable_all_diff()->add_exprs() = LinearExprToProto(expr);
   }
   return Constraint(proto);
+}
+
+Constraint CpModelBuilder::AddVariableElement(
+    LinearExpr index, absl::Span<const RealVar> variables, LinearExpr target) {
+  return AddElement(index, Expressions(variables), target);
 }
 
 Constraint CpModelBuilder::AddVariableElement(
@@ -1122,6 +1439,11 @@ MultipleCircuitConstraint CpModelBuilder::AddMultipleCircuitConstraint() {
 }
 
 TableConstraint CpModelBuilder::AddAllowedAssignments(
+    absl::Span<const RealVar> variables) {
+  return AddAllowedAssignments(Expressions(variables));
+}
+
+TableConstraint CpModelBuilder::AddAllowedAssignments(
     absl::Span<const LinearExpr> expressions) {
   ConstraintProto* const proto = cp_model_.add_constraints();
   for (const LinearExpr& expr : expressions) {
@@ -1148,6 +1470,11 @@ TableConstraint CpModelBuilder::AddAllowedAssignments(
     *proto->mutable_table()->add_exprs() = LinearExprToProto(expr);
   }
   return TableConstraint(proto);
+}
+
+TableConstraint CpModelBuilder::AddForbiddenAssignments(
+    absl::Span<const RealVar> variables) {
+  return AddForbiddenAssignments(Expressions(variables));
 }
 
 TableConstraint CpModelBuilder::AddForbiddenAssignments(
@@ -1239,15 +1566,30 @@ AutomatonConstraint CpModelBuilder::AddAutomaton(
 LinearExpressionProto CpModelBuilder::LinearExprToProto(const LinearExpr& expr,
                                                         bool negate) {
   LinearExpressionProto expr_proto;
-  for (const int var : expr.variables()) {
-    expr_proto.add_vars(var);
+  if (!negate) {
+    expr_proto.mutable_vars()->Assign(expr.variables().begin(),
+                                      expr.variables().end());
+    expr_proto.mutable_coeffs()->Assign(expr.coefficients().begin(),
+                                        expr.coefficients().end());
+    expr_proto.set_offset(expr.constant());
+    return expr_proto;
   }
-  const int64_t mult = negate ? -1 : 1;
-  for (const int64_t coeff : expr.coefficients()) {
-    expr_proto.add_coeffs(coeff * mult);
+  for (int i = 0; i < expr.variables().size(); ++i) {
+    AppendNegatedTerm(expr.variables()[i], expr.coefficients()[i], &expr_proto);
   }
-  expr_proto.set_offset(expr.constant() * mult);
+  if (expr.constant() == kint64min) {
+    expr_proto.set_offset(kint64max);
+    expr_proto.add_vars(IndexFromConstant(1));
+    expr_proto.add_coeffs(1);
+  } else {
+    expr_proto.set_offset(-expr.constant());
+  }
   return expr_proto;
+}
+
+Constraint CpModelBuilder::AddMinEquality(const LinearExpr& target,
+                                          absl::Span<const RealVar> vars) {
+  return AddMinEquality(target, Expressions(vars));
 }
 
 Constraint CpModelBuilder::AddMinEquality(const LinearExpr& target,
@@ -1284,6 +1626,11 @@ Constraint CpModelBuilder::AddMinEquality(
         LinearExprToProto(expr, /*negate=*/true);
   }
   return Constraint(ct);
+}
+
+Constraint CpModelBuilder::AddMaxEquality(const LinearExpr& target,
+                                          absl::Span<const RealVar> vars) {
+  return AddMaxEquality(target, Expressions(vars));
 }
 
 Constraint CpModelBuilder::AddMaxEquality(const LinearExpr& target,
@@ -1344,6 +1691,11 @@ Constraint CpModelBuilder::AddModuloEquality(const LinearExpr& target,
   *proto->mutable_int_mod()->add_exprs() = LinearExprToProto(var);
   *proto->mutable_int_mod()->add_exprs() = LinearExprToProto(mod);
   return Constraint(proto);
+}
+
+Constraint CpModelBuilder::AddMultiplicationEquality(
+    const LinearExpr& target, absl::Span<const RealVar> vars) {
+  return AddMultiplicationEquality(target, Expressions(vars));
 }
 
 Constraint CpModelBuilder::AddMultiplicationEquality(
@@ -1414,18 +1766,30 @@ void CpModelBuilder::Minimize(const LinearExpr& expr) {
   for (const int64_t coeff : expr.coefficients()) {
     cp_model_.mutable_objective()->add_coeffs(coeff);
   }
-  cp_model_.mutable_objective()->set_offset(expr.constant());
+  if (HasRealTerm(expr) && (expr.constant() > (int64_t{1} << 53) ||
+                            expr.constant() < -(int64_t{1} << 53))) {
+    cp_model_.mutable_objective()->add_vars(IndexFromConstant(1));
+    cp_model_.mutable_objective()->add_coeffs(expr.constant());
+  } else {
+    cp_model_.mutable_objective()->set_offset(expr.constant());
+  }
 }
 
 void CpModelBuilder::Maximize(const LinearExpr& expr) {
   ClearObjective();
-  for (const int x : expr.variables()) {
-    cp_model_.mutable_objective()->add_vars(x);
+  auto* objective = cp_model_.mutable_objective();
+  for (int i = 0; i < expr.variables().size(); ++i) {
+    AppendNegatedTerm(expr.variables()[i], expr.coefficients()[i], objective);
   }
-  for (const int64_t coeff : expr.coefficients()) {
-    cp_model_.mutable_objective()->add_coeffs(-coeff);
+  if (HasRealTerm(expr) && (expr.constant() > (int64_t{1} << 53) ||
+                            expr.constant() < -(int64_t{1} << 53))) {
+    objective->add_vars(IndexFromConstant(-1));
+    objective->add_coeffs(expr.constant());
+  } else {
+    objective->set_offset(expr.constant() == kint64min
+                              ? 0x1p63
+                              : static_cast<double>(-expr.constant()));
   }
-  cp_model_.mutable_objective()->set_offset(-expr.constant());
   cp_model_.mutable_objective()->set_scaling_factor(-1.0);
 }
 
@@ -1451,6 +1815,32 @@ void CpModelBuilder::Maximize(const DoubleLinearExpr& expr) {
   cp_model_.mutable_floating_point_objective()->set_maximize(true);
 }
 
+void CpModelBuilder::SetObjectiveDomain(const Domain& domain) {
+  CHECK(cp_model_.has_objective())
+      << "Set an integer-coefficient objective first.";
+  const auto& vars = cp_model_.objective().vars();
+  if (!domain.IsReal()) {
+    if (domain.IsEmpty()) {
+      // An empty legacy repeated field denotes an unrestricted activity.
+      FillDomainInProto(Domain::FromRealIntervals({}),
+                        cp_model_.mutable_objective());
+      return;
+    }
+    for (const int v : vars) {
+      CHECK(!cp_model_.variables(v).has_real_domain())
+          << "A real variable in the objective requires a real activity "
+             "domain.";
+    }
+  }
+  FillDomainInProto(domain, cp_model_.mutable_objective());
+}
+
+void CpModelBuilder::ClearObjectiveDomain() {
+  if (!cp_model_.has_objective()) return;
+  cp_model_.mutable_objective()->clear_domain();
+  cp_model_.mutable_objective()->clear_real_domain();
+}
+
 void CpModelBuilder::ClearObjective() {
   cp_model_.clear_objective();
   cp_model_.clear_floating_point_objective();
@@ -1458,6 +1848,13 @@ void CpModelBuilder::ClearObjective() {
 
 bool CpModelBuilder::HasObjective() const {
   return cp_model_.has_objective() || cp_model_.has_floating_point_objective();
+}
+
+void CpModelBuilder::AddDecisionStrategy(
+    absl::Span<const RealVar> variables,
+    DecisionStrategyProto::VariableSelectionStrategy var_strategy,
+    DecisionStrategyProto::DomainReductionStrategy domain_strategy) {
+  AddDecisionStrategy(Expressions(variables), var_strategy, domain_strategy);
 }
 
 void CpModelBuilder::AddDecisionStrategy(
@@ -1524,6 +1921,13 @@ void CpModelBuilder::AddDecisionStrategy(
   proto->set_domain_reduction_strategy(domain_strategy);
 }
 
+void CpModelBuilder::AddHint(RealVar var, double value) {
+  CHECK_EQ(var.builder_, this);
+  CHECK(std::isfinite(value));
+  cp_model_.mutable_solution_hint()->add_real_vars(var.index());
+  cp_model_.mutable_solution_hint()->add_real_values(value);
+}
+
 void CpModelBuilder::AddHint(IntVar var, int64_t value) {
   cp_model_.mutable_solution_hint()->add_vars(var.index());
   cp_model_.mutable_solution_hint()->add_values(value);
@@ -1583,13 +1987,15 @@ BoolVar CpModelBuilder::GetBoolVarFromProtoIndex(int index) {
   CHECK_GE(index, 0);
   CHECK_LT(index, cp_model_.variables_size());
   const IntegerVariableProto& proto = cp_model_.variables(index);
+  CHECK(!proto.has_real_domain())
+      << "A continuous variable cannot be a Boolean";
   CHECK_EQ(2, proto.domain_size())
       << "CpModelBuilder::GetBoolVarFromProtoIndex: The domain of the variable "
          "is not Boolean";
-  CHECK_GE(0, proto.domain(0))
+  CHECK_GE(proto.domain(0), 0)
       << "CpModelBuilder::GetBoolVarFromProtoIndex: The domain of the variable "
          "is not Boolean";
-  CHECK_LE(1, proto.domain(1))
+  CHECK_LE(proto.domain(1), 1)
       << "CpModelBuilder::GetBoolVarFromProtoIndex: The domain of the variable "
          "is not Boolean";
   return BoolVar(index, this);
@@ -1598,7 +2004,17 @@ BoolVar CpModelBuilder::GetBoolVarFromProtoIndex(int index) {
 IntVar CpModelBuilder::GetIntVarFromProtoIndex(int index) {
   CHECK_GE(index, 0);
   CHECK_LT(index, cp_model_.variables_size());
+  CHECK(!cp_model_.variables(index).has_real_domain())
+      << "Expected an integer variable";
   return IntVar(index, this);
+}
+
+RealVar CpModelBuilder::GetRealVarFromProtoIndex(int index) {
+  CHECK_GE(index, 0);
+  CHECK_LT(index, cp_model_.variables_size());
+  CHECK(cp_model_.variables(index).has_real_domain())
+      << "Expected a real variable";
+  return RealVar(index, this);
 }
 
 IntervalVar CpModelBuilder::GetIntervalVarFromProtoIndex(int index) {

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -197,6 +198,250 @@ TEST(IntVarTest, TestIntVarToBoolVarCast) {
   const IntVar int_false = cp_model.NewIntVar({0, 0});
   const BoolVar bool_false = int_false.ToBoolVar();
   EXPECT_EQ(int_false.index(), bool_false.index());
+}
+
+TEST(RealVarTest, HandlesUseTheSharedIndexSpaceAndKeepTheirTypes) {
+  CpModelBuilder model;
+  const BoolVar yes = model.TrueVar();
+  const IntVar integer = model.NewIntVar({-5, 9});
+  const Domain disjoint = Domain::FromRealIntervals({{0, 0.5}, {1, 2}});
+  const RealVar line = model.NewRealVar(disjoint).WithName("line");
+  EXPECT_EQ(line.index(), integer.index() + 1);
+  EXPECT_EQ(line.Name(), "line");
+  EXPECT_THAT(line.DebugString(), HasSubstr("0.5"));
+  EXPECT_EQ(line.Domain(), disjoint);
+  auto clone = model.Clone();
+  EXPECT_EQ(clone.GetRealVarFromProtoIndex(line.index()).Domain(), disjoint);
+  EXPECT_EQ(clone.GetBoolVarFromProtoIndex(yes.index()).index(), yes.index());
+  EXPECT_DEATH_IF_SUPPORTED(model.GetBoolVarFromProtoIndex(integer.index()),
+                            "Boolean");
+  EXPECT_DEATH_IF_SUPPORTED(model.GetBoolVarFromProtoIndex(line.index()),
+                            "Boolean");
+  EXPECT_DEATH_IF_SUPPORTED(model.GetIntVarFromProtoIndex(line.index()),
+                            "integer");
+  EXPECT_DEATH_IF_SUPPORTED(model.GetRealVarFromProtoIndex(integer.index()),
+                            "real");
+  model.FixVariable(line, 0.125);
+  EXPECT_TRUE(line.Domain().IsReal());
+  EXPECT_EQ(line.Domain().RealMin(), 0.125);
+  EXPECT_EQ(model.GetIntVarFromProtoIndex(integer.index()).Domain(),
+            Domain(-5, 9));
+}
+
+TEST(RealVarTest, BuildsClosedAndStrictMixedComparisonsWithoutRounding) {
+  CpModelBuilder model;
+  const RealVar x = model.NewRealVar(0, 1);
+  const RealVar y = model.NewRealVar(-1, 1);
+  const BoolVar literal = model.NewBoolVar();
+  const auto bounded = model.AddLessOrEqual(x + y, 0.125);
+  const auto equality = model.AddEquality(2 * x, 1);
+  EXPECT_THAT(bounded.Proto().linear().real_domain().intervals(),
+              ElementsAre(-std::numeric_limits<double>::infinity(), 0.125));
+  EXPECT_THAT(equality.Proto().linear().real_domain().intervals(),
+              ElementsAre(1, 1));
+  const auto reverse = model.AddGreaterOrEqual(0.5, x);
+  EXPECT_THAT(reverse.Proto().linear().real_domain().intervals(),
+              ElementsAre(-std::numeric_limits<double>::infinity(), 0.5));
+
+  model.AddNotEqual(x, y).OnlyEnforceIf(literal);
+  const int first = model.Proto().constraints_size();
+  model.AddLessThan(x, y).OnlyEnforceIf(literal);
+  EXPECT_TRUE(model.Proto().constraints(first).has_lin_max());
+  EXPECT_TRUE(model.Proto().constraints(first).enforcement_literal().empty());
+  const auto& disequality = model.Proto().constraints(first + 1);
+  EXPECT_TRUE(disequality.has_all_diff());
+  EXPECT_THAT(disequality.enforcement_literal(), ElementsAre(literal.index()));
+
+  const int64_t large = (int64_t{1} << 54) + 1;
+  const auto exact = model.AddEquality(x + large, y);
+  EXPECT_THAT(exact.Proto().linear().coeffs(), ElementsAre(1, -1, large));
+  EXPECT_THAT(exact.Proto().linear().real_domain().intervals(),
+              ElementsAre(0, 0));
+  EXPECT_EQ(ValidateMixedCpModel(model.Build()), "");
+}
+
+TEST(RealVarTest, MinAndAbsRepresentNegatedInt64MinimumExactly) {
+  CpModelBuilder model;
+  const RealVar x = model.NewRealVar(-1, 1);
+  const RealVar y = model.NewRealVar();
+  const LinearExpr expr = kint64min * x + kint64min;
+  const auto minimum = model.AddMinEquality(y, {expr});
+  const auto absolute = model.AddAbsEquality(y, expr);
+  const auto check = [&model, x](const LinearExpressionProto& negated) {
+    ASSERT_EQ(negated.vars_size(), 3);
+    EXPECT_EQ(negated.vars(0), x.index());
+    EXPECT_EQ(negated.vars(1), x.index());
+    EXPECT_EQ(model.GetIntVarFromProtoIndex(negated.vars(2)).Domain(),
+              Domain(1));
+    EXPECT_THAT(negated.coeffs(), ElementsAre(kint64max, 1, 1));
+    EXPECT_EQ(negated.offset(), kint64max);
+  };
+  check(minimum.Proto().lin_max().exprs(0));
+  check(absolute.Proto().lin_max().exprs(1));
+  EXPECT_EQ(ValidateMixedCpModel(model.Build()), "");
+}
+
+TEST(RealVarTest, IntervalEndOffsetCanExceedInt64Exactly) {
+  CpModelBuilder model;
+  const RealVar x = model.NewRealVar(-4, 4);
+  const BoolVar present = model.NewBoolVar();
+  const int64_t size = (int64_t{1} << 53) + 1;
+  for (bool optional : {false, true}) {
+    const LinearExpr start = x + kint64max;
+    const int row = model.Proto().constraints_size();
+    const auto task =
+        optional ? model.NewOptionalFixedSizeIntervalVar(start, size, present)
+                 : model.NewFixedSizeIntervalVar(start, size);
+    const auto& interval = model.Proto().constraints(task.index());
+    ASSERT_EQ(interval.interval().end().vars_size(), 1);
+    const int end = interval.interval().end().vars(0);
+    EXPECT_TRUE(model.Proto().variables(end).has_real_domain());
+    EXPECT_EQ(interval.interval().size().offset(), size);
+    EXPECT_EQ(interval.interval().start().offset(), kint64max);
+    EXPECT_EQ(interval.enforcement_literal_size(), optional ? 1 : 0);
+    if (optional) {
+      EXPECT_EQ(interval.enforcement_literal(0), present.index());
+    }
+    const auto& equality = model.Proto().constraints(row);
+    EXPECT_TRUE(equality.enforcement_literal().empty());
+    const auto& linear = equality.linear();
+    ASSERT_EQ(linear.vars_size(), 4);
+    EXPECT_EQ(linear.vars(0), end);
+    EXPECT_EQ(linear.vars(1), x.index());
+    EXPECT_EQ(model.GetIntVarFromProtoIndex(linear.vars(2)).Domain(),
+              Domain(1));
+    EXPECT_EQ(model.GetIntVarFromProtoIndex(linear.vars(3)).Domain(),
+              Domain(-1));
+    EXPECT_THAT(linear.coeffs(), ElementsAre(1, -1, -size, kint64max));
+    EXPECT_THAT(linear.real_domain().intervals(), ElementsAre(0.0, 0.0));
+  }
+  EXPECT_EQ(ValidateMixedCpModel(model.Build()), "");
+}
+
+TEST(LinearExprTest, DetectsOutOfRangeArithmetic) {
+  CpModelBuilder model;
+  const RealVar x = model.NewRealVar();
+  const LinearExpr expr = kint64min * x + kint64min;
+  EXPECT_DEATH_IF_SUPPORTED((void)(expr - 1), "exceeds int64");
+  EXPECT_DEATH_IF_SUPPORTED((void)(expr + expr), "exceeds int64");
+  EXPECT_DEATH_IF_SUPPORTED((void)(2 * expr), "exceeds int64");
+  EXPECT_THAT(expr.DebugString(), HasSubstr(" - 9223372036854775808"));
+  EXPECT_EQ((expr - LinearExpr(kint64min)).constant(), 0);
+}
+
+TEST(RealVarTest, ExpressionsCanAppendOrSubtractThemselves) {
+  CpModelBuilder model;
+  const RealVar x = model.NewRealVar();
+  LinearExpr expr = 2 * x + 1;
+  expr += expr;
+  expr -= expr;
+  EXPECT_THAT(expr.coefficients(), ElementsAre(2, 2, -2, -2));
+  EXPECT_EQ(expr.constant(), 0);
+  LinearExpr aliased = 2 * x + 1;
+  const LinearExpr difference = aliased - std::move(aliased);
+  EXPECT_THAT(difference.coefficients(), ElementsAre(2, -2));
+  EXPECT_EQ(difference.constant(), 0);
+  DoubleLinearExpr floating = 0.5 * x + 0.25;
+  floating += floating;
+  floating -= floating;
+  EXPECT_THAT(floating.coefficients(), ElementsAre(0.5, 0.5, -0.5, -0.5));
+  EXPECT_EQ(floating.constant(), 0.0);
+}
+
+TEST(RealVarTest, ExplicitIntegerRhsPreservesLatticeAndConditionalRows) {
+  CpModelBuilder model;
+  const RealVar x = model.NewRealVar();
+  const auto real = model.AddLinearConstraint(
+      x + 1, Domain::FromRealIntervals({{0.1, 0.25}}));
+  EXPECT_THAT(real.Proto().linear().real_domain().intervals(),
+              ElementsAre(0.1, 0.25));
+  const auto membership = model.AddLinearConstraint(x, Domain(0, 3));
+  const int witness = membership.Proto().linear().vars(1);
+  EXPECT_EQ(model.GetIntVarFromProtoIndex(witness).Domain(), Domain(0, 3));
+  const auto wide = model.AddLinearConstraint(x, Domain::AllValues());
+  EXPECT_TRUE(wide.Proto().linear().has_real_domain());
+  const auto empty = model.AddLinearConstraint(x, Domain());
+  EXPECT_TRUE(empty.Proto().linear().has_real_domain());
+  EXPECT_TRUE(empty.Proto().linear().real_domain().intervals().empty());
+  EXPECT_EQ(ValidateMixedCpModel(model.Build()), "");
+}
+
+TEST(RealVarTest, SetsAndClearsRawObjectiveDomain) {
+  CpModelBuilder model;
+  const RealVar x = model.NewRealVar(0, 5);
+  model.Maximize(2 * x + 7);
+  const Domain rhs = Domain::FromRealIntervals({{-8.5, -0.5}});
+  model.SetObjectiveDomain(rhs);
+  const auto& objective = model.Proto().objective();
+  EXPECT_THAT(objective.coeffs(), ElementsAre(-2));
+  EXPECT_THAT(objective.real_domain().intervals(), ElementsAre(-8.5, -0.5));
+  EXPECT_EQ(objective.offset(), -7);
+  EXPECT_EQ(objective.scaling_factor(), -1);
+  EXPECT_TRUE(ValidateMixedCpModel(model.Build()).empty());
+  EXPECT_DEATH_IF_SUPPORTED(model.SetObjectiveDomain(Domain(-1, 1)),
+                            "requires a real activity domain");
+
+  model.SetObjectiveDomain(Domain());
+  EXPECT_TRUE(objective.has_real_domain());
+  EXPECT_TRUE(objective.real_domain().intervals().empty());
+  model.ClearObjectiveDomain();
+  EXPECT_FALSE(objective.has_real_domain());
+  EXPECT_TRUE(model.HasObjective());
+
+  const IntVar i = model.NewIntVar({0, 5});
+  model.Minimize(i);
+  model.SetObjectiveDomain(rhs);
+  model.SetObjectiveDomain(Domain(2, 4));
+  EXPECT_FALSE(model.Proto().objective().has_real_domain());
+  EXPECT_THAT(model.Proto().objective().domain(), ElementsAre(2, 4));
+
+  model.Minimize(DoubleLinearExpr(x) * 0.5);
+  EXPECT_DEATH_IF_SUPPORTED(model.SetObjectiveDomain(rhs),
+                            "integer-coefficient objective");
+}
+
+TEST(RealVarTest, TypedHintsAndObjectivesSurviveCloning) {
+  CpModelBuilder model;
+  const RealVar x = model.NewRealVar(-1, 1);
+  const IntVar i = model.NewIntVar({0, 3});
+  model.AddHint(x, 0.25);
+  model.AddHint(i, 2);
+  model.Maximize(0.75 * x);
+  auto clone = model.Clone();
+  EXPECT_THAT(clone.Proto().floating_point_objective().coeffs(),
+              ElementsAre(0.75));
+  EXPECT_THAT(clone.Proto().solution_hint().real_vars(),
+              ElementsAre(x.index()));
+  EXPECT_THAT(clone.Proto().solution_hint().real_values(), ElementsAre(0.25));
+  EXPECT_THAT(clone.Proto().solution_hint().values(), ElementsAre(2));
+  EXPECT_EQ(ValidateMixedCpModel(clone.Build()), "");
+  model.Minimize(2 * x + i);
+  EXPECT_THAT(model.Proto().objective().coeffs(), ElementsAre(2, 1));
+  EXPECT_EQ(ValidateMixedCpModel(model.Build()), "");
+  clone.ClearHints();
+  EXPECT_EQ(clone.Proto().solution_hint().real_vars_size(), 0);
+}
+
+TEST(RealVarTest, CollectionsAndFractionalSchedulingDataReachTheProto) {
+  CpModelBuilder model;
+  const RealVar x = model.NewRealVar(0, 3);
+  const RealVar y = model.NewRealVar(0, 3);
+  const std::vector<RealVar> vars{x, y};
+  const IntVar index = model.NewIntVar({0, 1});
+  const BoolVar present = model.NewBoolVar();
+  const auto optional = model.NewOptionalFixedSizeIntervalVar(x, 0.25, present);
+  const auto& interval = model.Proto().constraints(optional.index()).interval();
+  EXPECT_EQ(model.GetRealVarFromProtoIndex(interval.size().vars(0))
+                .Domain()
+                .RealMin(),
+            0.25);
+  model.AddAllDifferent(vars);
+  model.AddVariableElement(index, vars, x);
+  model.AddAllowedAssignments(vars).AddTuple({1, 2});
+  model.AddMaxEquality(x, vars);
+  model.AddMultiplicationEquality(y, vars);
+  model.AddReservoirConstraint(-1, 3).AddOptionalEvent(x, 0.5, present);
+  EXPECT_EQ(ValidateMixedCpModel(model.Build()), "");
 }
 
 TEST(LinearExprTest, TestApi) {
