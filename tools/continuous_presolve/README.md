@@ -71,6 +71,7 @@ const CpSolverResponse result = SolveWithParameters(model.Build(), params);
 | Python | `m.new_real_var(0.0, 1.0, "x")`，`m.add(2*x == 0.5)`，随后 `r = cp_model.CpSolver().presolve(m)`。检查 `r.status` 和 `r.tightened_variables`。 |
 | Java | `m.newRealVar(0, 1, "x")`，`m.addRealLinearConstraint(new NumericVariable[]{x}, new long[]{2}, 1, 1)`。在 `CpSolver.getParameters()` 设置 `stopAfterPresolve` 和 `fillTightenedDomainsInResponse`。 |
 | C# | `m.NewRealVar(0, 1, "x")`，`m.AddRealLinearConstraint(new INumericVariable[]{x}, new long[]{2}, 1, 1)`。在 `CpSolver.StringParameters` 设置相同的两个原生参数。 |
+| Julia 模型文件 | 仓库中的 `ORToolsGenerated.jl` 可使用 `RealDomainProto` 读写连续变量、实线性行、目标活动域和分数 hint。可将模型交给由本分支编译的原生入口。具体构造方法见 [Julia 模型包说明](../../ortools/julia/ORToolsGenerated.jl/README.md)。 |
 
 表中 Python 等式将变量固定为 0.25，Java 和 C# 的等式将变量固定为 0.5。Java、C# 的类型化辅助方法覆盖变量、闭区间并和实线性行。更多原生约束可用相应语言的模型 proto 构造。
 
