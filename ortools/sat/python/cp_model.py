@@ -47,6 +47,7 @@ rather than for solving specific optimization problems.
 """
 
 import copy
+import math
 import threading
 import time
 import warnings
@@ -295,12 +296,16 @@ def _convert_to_series_and_validate_index(value_or_series, index):
     return pd.Series(data=value_or_series, index=index)
 
 
+class RealVar(cmh.IntVar):
+    """A continuous variable for presolve, sharing the native expression builder."""
+
+
 class CpModel(cmh.CpBaseModel):
     """Methods for building a CP model.
 
     Methods beginning with:
 
-    * ```new_``` create integer, boolean, or interval variables.
+    * ```new_``` create integer, real, boolean, or interval variables.
     * ```add_``` create new constraints and add them to the model.
     """
 
@@ -325,9 +330,8 @@ class CpModel(cmh.CpBaseModel):
     def new_int_var(self, lb: IntegralT, ub: IntegralT, name: str) -> IntVar:
         """Create an integer variable with domain [lb, ub].
 
-        The CP-SAT solver is limited to integer variables. If you have fractional
-        values, scale them up so that they become integers; if you have strings,
-        encode them as integers.
+        Integer variables can be searched by CP-SAT. For continuous presolve
+        use new_real_var() or new_real_var_from_domain().
 
         Args:
           lb: Lower bound for the variable.
@@ -361,7 +365,28 @@ class CpModel(cmh.CpBaseModel):
         Returns:
             a variable whose domain is the given domain.
         """
+        if domain.is_real():
+            raise TypeError("Use new_real_var_from_domain() with a real domain")
         return IntVar(self.model_proto).with_name(name).with_domain(domain)
+
+    def new_real_var(self, lb: float, ub: float, name: str) -> RealVar:
+        """Creates a real variable with the closed interval [lb, ub]."""
+        return self.new_real_var_from_domain(
+            Domain.from_real_intervals([(lb, ub)]), name
+        )
+
+    def new_real_var_from_domain(self, domain: Domain, name: str) -> RealVar:
+        """Creates a variable over a nonempty union of closed real intervals."""
+        if not domain.is_real() or domain.is_empty():
+            raise ValueError("Expected a nonempty real domain")
+        var = RealVar(self.model_proto)
+        var.name = name
+        var.domain = domain
+        return var
+
+    def new_real_constant(self, value: float) -> RealVar:
+        """A fixed real variable, usable as an exact binary64 expression operand."""
+        return self.new_real_var(value, value, "")
 
     def new_bool_var(self, name: str) -> IntVar:
         """Creates a 0-1 variable with the given name."""
@@ -469,12 +494,24 @@ class CpModel(cmh.CpBaseModel):
     # Linear constraints.
 
     def add_linear_constraint(
-        self, linear_expr: LinearExprT, lb: IntegralT, ub: IntegralT
+        self, linear_expr: LinearExprT, lb: NumberT, ub: NumberT
     ) -> Constraint:
         """Adds the constraint: `lb <= linear_expr <= ub`."""
+        if isinstance(linear_expr, LinearExpr) and any(
+            v.proto.has_real_domain() for v in FlatIntExpr(linear_expr).vars
+        ):
+            return self.add_real_linear_constraint(linear_expr, lb, ub)
         return self.add_linear_expression_in_domain(
             linear_expr,
             sorted_interval_list.Domain(lb, ub),  # pyrefly: ignore[bad-argument-type]
+        )
+
+    def add_real_linear_constraint(
+        self, linear_expr: LinearExprT, lb: float, ub: float
+    ) -> Constraint:
+        """Restricts an integer-coefficient expression to the closed real RHS."""
+        return self.add_linear_expression_in_domain(
+            linear_expr, Domain.from_real_intervals([(lb, ub)])
         )
 
     def add_linear_expression_in_domain(
@@ -491,6 +528,14 @@ class CpModel(cmh.CpBaseModel):
                     f" coefficients or constants: {type(linear_expr).__name__!r}"
                 )
             return self._add_bounded_linear_expression(ble)
+        if domain.is_real() and isinstance(linear_expr, (float, np.floating)):
+            if not math.isfinite(linear_expr):
+                raise ValueError("Real expression constants must be finite")
+            return (
+                self.add_bool_and([])
+                if domain.contains(float(linear_expr))
+                else self.add_bool_or([])
+            )
         if isinstance(linear_expr, IntegralTypes):
             if not domain.contains(int(linear_expr)):
                 return self.add_bool_or([])  # Evaluate to false.
@@ -1534,7 +1579,17 @@ class CpModel(cmh.CpBaseModel):
             raise ValueError(
                 f"get_int_var_from_proto_index: out of bound index {index}"
             )
+        if self.model_proto.variables[index].has_real_domain():
+            raise TypeError("Index refers to a real variable")
         return IntVar(self.model_proto, index)
+
+    def get_real_var_from_proto_index(self, index: int) -> RealVar:
+        """Retrieves a real variable without changing its proto index."""
+        if index < 0 or index >= len(self.model_proto.variables):
+            raise ValueError(f"Real variable index out of range: {index}")
+        if not self.model_proto.variables[index].has_real_domain():
+            raise TypeError("Index refers to an integer variable")
+        return RealVar(self.model_proto, index)
 
     def get_interval_var_from_proto_index(self, index: int) -> IntervalVar:
         """Returns an already created interval variable from its index."""
@@ -1611,6 +1666,35 @@ class CpModel(cmh.CpBaseModel):
             or self.model_proto.has_floating_point_objective()
         )
 
+    def set_objective_domain(self, domain: Domain) -> None:
+        """Restricts the raw integer-coefficient objective sum before offset or scaling.
+
+        maximize() stores negated coefficients. An empty domain is infeasible.
+        """
+        if not self.model_proto.has_objective():
+            raise ValueError("Set an integer-coefficient objective first")
+        objective = self.model_proto.objective
+        if (
+            not domain.is_empty()
+            and not domain.is_real()
+            and any(
+                self.model_proto.variables[v].has_real_domain() for v in objective.vars
+            )
+        ):
+            raise TypeError("Real objective terms require a real activity domain")
+        self.clear_objective_domain()
+        bounds = domain.flattened_intervals()
+        if domain.is_real() or domain.is_empty():
+            objective.real_domain.intervals.extend(bounds)
+        else:
+            objective.domain.extend(bounds)
+
+    def clear_objective_domain(self) -> None:
+        """Removes the objective activity restriction."""
+        if self.model_proto.has_objective():
+            self.model_proto.objective.domain.clear()
+            self.model_proto.objective.clear_real_domain()
+
     def clear_objective(self):
         """Clears the objective of the model."""
         self.model_proto.clear_objective()
@@ -1677,6 +1761,9 @@ class CpModel(cmh.CpBaseModel):
             c.clear_name()
 
     @overload
+    def add_hint(self, var: RealVar, value: float) -> None: ...
+
+    @overload
     def add_hint(self, var: IntVar, value: int) -> None: ...
 
     @overload
@@ -1687,7 +1774,17 @@ class CpModel(cmh.CpBaseModel):
 
     def add_hint(self, var, value) -> None:
         """Adds 'var == value' as a hint to the solver."""
-        if var.index >= 0:
+        if isinstance(var, IntVar) and var.proto.has_real_domain():
+            real_value = float(value)
+            if not math.isfinite(real_value):
+                raise ValueError("Real hint must be finite")
+            if isinstance(value, IntegralTypes) and int(value) != int(real_value):
+                raise ValueError(
+                    "Real hint integer is not exactly representable as binary64"
+                )
+            self.model_proto.solution_hint.real_vars.append(var.index)
+            self.model_proto.solution_hint.real_values.append(real_value)
+        elif var.index >= 0:
             self.model_proto.solution_hint.vars.append(var.index)
             self.model_proto.solution_hint.values.append(int(value))
         else:
@@ -1788,10 +1885,31 @@ class CpSolver:
         solution_callback: Optional["CpSolverSolutionCallback"] = None,
     ) -> cmh.CpSolverStatus:
         """Solves a problem and passes each solution to the callback if not null."""
+        return self._solve_with_parameters(model, self.parameters, solution_callback)
+
+    def presolve(self, model: CpModel) -> cmh.CpSolverResponse:
+        """Runs native presolve and returns tightened_variables in original index order.
+
+        UNKNOWN can mean successful bound tightening without a feasibility proof.
+        Inspect status and solution_info for infeasibility or invalid input.
+        """
+        parameters = cmh.SatParameters()
+        parameters.copy_from(self.parameters)
+        parameters.stop_after_presolve = True
+        parameters.fill_tightened_domains_in_response = True
+        self._solve_with_parameters(model, parameters, None)
+        return self.response_proto
+
+    def _solve_with_parameters(
+        self,
+        model: CpModel,
+        parameters: cmh.SatParameters,
+        solution_callback: Optional["CpSolverSolutionCallback"],
+    ) -> cmh.CpSolverStatus:
         with self.__lock:
             self.__solve_wrapper = cmh.SolveWrapper()
 
-        self.__solve_wrapper.set_parameters(self.parameters)
+        self.__solve_wrapper.set_parameters(parameters)
         if solution_callback is not None:
             self.__solve_wrapper.add_solution_callback(solution_callback)
 

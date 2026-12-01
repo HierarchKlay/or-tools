@@ -5,18 +5,18 @@ import ProtoBuf as PB
 using ProtoBuf: OneOf
 using ProtoBuf.EnumX: @enumx
 
-export LinearExpressionProto, CpSolverSolution, SparsePermutationProto
-export IntegerVariableProto, BoolArgumentProto, FloatObjectiveProto
-export PartialVariableAssignment, LinearConstraintProto, CpObjectiveProto
-export InverseConstraintProto, var"DecisionStrategyProto.VariableSelectionStrategy"
-export DenseMatrixProto, ListOfVariablesProto, CpSolverStatus, NoOverlap2DConstraintProto
+export LinearExpressionProto, CpSolverSolution, SparsePermutationProto, BoolArgumentProto
+export FloatObjectiveProto, PartialVariableAssignment
+export var"DecisionStrategyProto.VariableSelectionStrategy", DenseMatrixProto
+export ListOfVariablesProto, RealDomainProto, CpSolverStatus, NoOverlap2DConstraintProto
 export CircuitConstraintProto, NoOverlapConstraintProto
 export var"DecisionStrategyProto.DomainReductionStrategy", LinearArgumentProto
-export IntervalConstraintProto, AllDifferentConstraintProto, ReservoirConstraintProto
-export ElementConstraintProto, TableConstraintProto, AutomatonConstraintProto
-export CumulativeConstraintProto, var"RoutesConstraintProto.NodeExpressions", SymmetryProto
-export CpSolverResponse, DecisionStrategyProto, RoutesConstraintProto, ConstraintProto
-export CpModelProto
+export IntervalConstraintProto, AllDifferentConstraintProto, InverseConstraintProto
+export ReservoirConstraintProto, ElementConstraintProto, TableConstraintProto
+export AutomatonConstraintProto, CumulativeConstraintProto
+export var"RoutesConstraintProto.NodeExpressions", SymmetryProto, CpObjectiveProto
+export LinearConstraintProto, IntegerVariableProto, DecisionStrategyProto
+export RoutesConstraintProto, CpSolverResponse, ConstraintProto, CpModelProto
 
 
 struct LinearExpressionProto
@@ -127,42 +127,6 @@ function PB._encoded_size(x::SparsePermutationProto)
     return encoded_size
 end
 
-struct IntegerVariableProto
-    name::String
-    domain::Vector{Int64}
-end
-PB.default_values(::Type{IntegerVariableProto}) = (;name = "", domain = Vector{Int64}())
-PB.field_numbers(::Type{IntegerVariableProto}) = (;name = 1, domain = 2)
-
-function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:IntegerVariableProto}, _endpos::Int=0, _group::Bool=false)
-    name = ""
-    domain = PB.BufferedVector{Int64}()
-    while !PB.message_done(d, _endpos, _group)
-        field_number, wire_type = PB.decode_tag(d)
-        if field_number == 1
-            name = PB.decode(d, String)
-        elseif field_number == 2
-            PB.decode!(d, wire_type, domain)
-        else
-            Base.skip(d, wire_type)
-        end
-    end
-    return IntegerVariableProto(name, domain[])
-end
-
-function PB.encode(e::PB.AbstractProtoEncoder, x::IntegerVariableProto)
-    initpos = position(e.io)
-    !isempty(x.name) && PB.encode(e, 1, x.name)
-    !isempty(x.domain) && PB.encode(e, 2, x.domain)
-    return position(e.io) - initpos
-end
-function PB._encoded_size(x::IntegerVariableProto)
-    encoded_size = 0
-    !isempty(x.name) && (encoded_size += PB._encoded_size(x.name, 1))
-    !isempty(x.domain) && (encoded_size += PB._encoded_size(x.domain, 2))
-    return encoded_size
-end
-
 struct BoolArgumentProto
     literals::Vector{Int32}
 end
@@ -198,15 +162,19 @@ struct FloatObjectiveProto
     coeffs::Vector{Float64}
     offset::Float64
     maximize::Bool
+    domain_mins::Vector{Int64}
+    domain_maxs::Vector{Int64}
 end
-PB.default_values(::Type{FloatObjectiveProto}) = (;vars = Vector{Int32}(), coeffs = Vector{Float64}(), offset = zero(Float64), maximize = false)
-PB.field_numbers(::Type{FloatObjectiveProto}) = (;vars = 1, coeffs = 2, offset = 3, maximize = 4)
+PB.default_values(::Type{FloatObjectiveProto}) = (;vars = Vector{Int32}(), coeffs = Vector{Float64}(), offset = zero(Float64), maximize = false, domain_mins = Vector{Int64}(), domain_maxs = Vector{Int64}())
+PB.field_numbers(::Type{FloatObjectiveProto}) = (;vars = 1, coeffs = 2, offset = 3, maximize = 4, domain_mins = 5, domain_maxs = 6)
 
 function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:FloatObjectiveProto}, _endpos::Int=0, _group::Bool=false)
     vars = PB.BufferedVector{Int32}()
     coeffs = PB.BufferedVector{Float64}()
     offset = zero(Float64)
     maximize = false
+    domain_mins = PB.BufferedVector{Int64}()
+    domain_maxs = PB.BufferedVector{Int64}()
     while !PB.message_done(d, _endpos, _group)
         field_number, wire_type = PB.decode_tag(d)
         if field_number == 1
@@ -217,11 +185,15 @@ function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:FloatObjectiveProto}, _e
             offset = PB.decode(d, Float64)
         elseif field_number == 4
             maximize = PB.decode(d, Bool)
+        elseif field_number == 5
+            PB.decode!(d, wire_type, domain_mins)
+        elseif field_number == 6
+            PB.decode!(d, wire_type, domain_maxs)
         else
             Base.skip(d, wire_type)
         end
     end
-    return FloatObjectiveProto(vars[], coeffs[], offset, maximize)
+    return FloatObjectiveProto(vars[], coeffs[], offset, maximize, domain_mins[], domain_maxs[])
 end
 
 function PB.encode(e::PB.AbstractProtoEncoder, x::FloatObjectiveProto)
@@ -230,6 +202,8 @@ function PB.encode(e::PB.AbstractProtoEncoder, x::FloatObjectiveProto)
     !isempty(x.coeffs) && PB.encode(e, 2, x.coeffs)
     x.offset !== zero(Float64) && PB.encode(e, 3, x.offset)
     x.maximize != false && PB.encode(e, 4, x.maximize)
+    !isempty(x.domain_mins) && PB.encode(e, 5, x.domain_mins)
+    !isempty(x.domain_maxs) && PB.encode(e, 6, x.domain_maxs)
     return position(e.io) - initpos
 end
 function PB._encoded_size(x::FloatObjectiveProto)
@@ -238,198 +212,56 @@ function PB._encoded_size(x::FloatObjectiveProto)
     !isempty(x.coeffs) && (encoded_size += PB._encoded_size(x.coeffs, 2))
     x.offset !== zero(Float64) && (encoded_size += PB._encoded_size(x.offset, 3))
     x.maximize != false && (encoded_size += PB._encoded_size(x.maximize, 4))
+    !isempty(x.domain_mins) && (encoded_size += PB._encoded_size(x.domain_mins, 5))
+    !isempty(x.domain_maxs) && (encoded_size += PB._encoded_size(x.domain_maxs, 6))
     return encoded_size
 end
 
 struct PartialVariableAssignment
     vars::Vector{Int32}
     values::Vector{Int64}
+    real_vars::Vector{Int32}
+    real_values::Vector{Float64}
 end
-PB.default_values(::Type{PartialVariableAssignment}) = (;vars = Vector{Int32}(), values = Vector{Int64}())
-PB.field_numbers(::Type{PartialVariableAssignment}) = (;vars = 1, values = 2)
+PB.default_values(::Type{PartialVariableAssignment}) = (;vars = Vector{Int32}(), values = Vector{Int64}(), real_vars = Vector{Int32}(), real_values = Vector{Float64}())
+PB.field_numbers(::Type{PartialVariableAssignment}) = (;vars = 1, values = 2, real_vars = 3, real_values = 4)
 
 function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:PartialVariableAssignment}, _endpos::Int=0, _group::Bool=false)
     vars = PB.BufferedVector{Int32}()
     values = PB.BufferedVector{Int64}()
+    real_vars = PB.BufferedVector{Int32}()
+    real_values = PB.BufferedVector{Float64}()
     while !PB.message_done(d, _endpos, _group)
         field_number, wire_type = PB.decode_tag(d)
         if field_number == 1
             PB.decode!(d, wire_type, vars)
         elseif field_number == 2
             PB.decode!(d, wire_type, values)
+        elseif field_number == 3
+            PB.decode!(d, wire_type, real_vars)
+        elseif field_number == 4
+            PB.decode!(d, wire_type, real_values)
         else
             Base.skip(d, wire_type)
         end
     end
-    return PartialVariableAssignment(vars[], values[])
+    return PartialVariableAssignment(vars[], values[], real_vars[], real_values[])
 end
 
 function PB.encode(e::PB.AbstractProtoEncoder, x::PartialVariableAssignment)
     initpos = position(e.io)
     !isempty(x.vars) && PB.encode(e, 1, x.vars)
     !isempty(x.values) && PB.encode(e, 2, x.values)
+    !isempty(x.real_vars) && PB.encode(e, 3, x.real_vars)
+    !isempty(x.real_values) && PB.encode(e, 4, x.real_values)
     return position(e.io) - initpos
 end
 function PB._encoded_size(x::PartialVariableAssignment)
     encoded_size = 0
     !isempty(x.vars) && (encoded_size += PB._encoded_size(x.vars, 1))
     !isempty(x.values) && (encoded_size += PB._encoded_size(x.values, 2))
-    return encoded_size
-end
-
-struct LinearConstraintProto
-    vars::Vector{Int32}
-    coeffs::Vector{Int64}
-    domain::Vector{Int64}
-end
-PB.default_values(::Type{LinearConstraintProto}) = (;vars = Vector{Int32}(), coeffs = Vector{Int64}(), domain = Vector{Int64}())
-PB.field_numbers(::Type{LinearConstraintProto}) = (;vars = 1, coeffs = 2, domain = 3)
-
-function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:LinearConstraintProto}, _endpos::Int=0, _group::Bool=false)
-    vars = PB.BufferedVector{Int32}()
-    coeffs = PB.BufferedVector{Int64}()
-    domain = PB.BufferedVector{Int64}()
-    while !PB.message_done(d, _endpos, _group)
-        field_number, wire_type = PB.decode_tag(d)
-        if field_number == 1
-            PB.decode!(d, wire_type, vars)
-        elseif field_number == 2
-            PB.decode!(d, wire_type, coeffs)
-        elseif field_number == 3
-            PB.decode!(d, wire_type, domain)
-        else
-            Base.skip(d, wire_type)
-        end
-    end
-    return LinearConstraintProto(vars[], coeffs[], domain[])
-end
-
-function PB.encode(e::PB.AbstractProtoEncoder, x::LinearConstraintProto)
-    initpos = position(e.io)
-    !isempty(x.vars) && PB.encode(e, 1, x.vars)
-    !isempty(x.coeffs) && PB.encode(e, 2, x.coeffs)
-    !isempty(x.domain) && PB.encode(e, 3, x.domain)
-    return position(e.io) - initpos
-end
-function PB._encoded_size(x::LinearConstraintProto)
-    encoded_size = 0
-    !isempty(x.vars) && (encoded_size += PB._encoded_size(x.vars, 1))
-    !isempty(x.coeffs) && (encoded_size += PB._encoded_size(x.coeffs, 2))
-    !isempty(x.domain) && (encoded_size += PB._encoded_size(x.domain, 3))
-    return encoded_size
-end
-
-struct CpObjectiveProto
-    vars::Vector{Int32}
-    coeffs::Vector{Int64}
-    offset::Float64
-    scaling_factor::Float64
-    domain::Vector{Int64}
-    scaling_was_exact::Bool
-    integer_before_offset::Int64
-    integer_after_offset::Int64
-    integer_scaling_factor::Int64
-end
-PB.default_values(::Type{CpObjectiveProto}) = (;vars = Vector{Int32}(), coeffs = Vector{Int64}(), offset = zero(Float64), scaling_factor = zero(Float64), domain = Vector{Int64}(), scaling_was_exact = false, integer_before_offset = zero(Int64), integer_after_offset = zero(Int64), integer_scaling_factor = zero(Int64))
-PB.field_numbers(::Type{CpObjectiveProto}) = (;vars = 1, coeffs = 4, offset = 2, scaling_factor = 3, domain = 5, scaling_was_exact = 6, integer_before_offset = 7, integer_after_offset = 9, integer_scaling_factor = 8)
-
-function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:CpObjectiveProto}, _endpos::Int=0, _group::Bool=false)
-    vars = PB.BufferedVector{Int32}()
-    coeffs = PB.BufferedVector{Int64}()
-    offset = zero(Float64)
-    scaling_factor = zero(Float64)
-    domain = PB.BufferedVector{Int64}()
-    scaling_was_exact = false
-    integer_before_offset = zero(Int64)
-    integer_after_offset = zero(Int64)
-    integer_scaling_factor = zero(Int64)
-    while !PB.message_done(d, _endpos, _group)
-        field_number, wire_type = PB.decode_tag(d)
-        if field_number == 1
-            PB.decode!(d, wire_type, vars)
-        elseif field_number == 4
-            PB.decode!(d, wire_type, coeffs)
-        elseif field_number == 2
-            offset = PB.decode(d, Float64)
-        elseif field_number == 3
-            scaling_factor = PB.decode(d, Float64)
-        elseif field_number == 5
-            PB.decode!(d, wire_type, domain)
-        elseif field_number == 6
-            scaling_was_exact = PB.decode(d, Bool)
-        elseif field_number == 7
-            integer_before_offset = PB.decode(d, Int64)
-        elseif field_number == 9
-            integer_after_offset = PB.decode(d, Int64)
-        elseif field_number == 8
-            integer_scaling_factor = PB.decode(d, Int64)
-        else
-            Base.skip(d, wire_type)
-        end
-    end
-    return CpObjectiveProto(vars[], coeffs[], offset, scaling_factor, domain[], scaling_was_exact, integer_before_offset, integer_after_offset, integer_scaling_factor)
-end
-
-function PB.encode(e::PB.AbstractProtoEncoder, x::CpObjectiveProto)
-    initpos = position(e.io)
-    !isempty(x.vars) && PB.encode(e, 1, x.vars)
-    !isempty(x.coeffs) && PB.encode(e, 4, x.coeffs)
-    x.offset !== zero(Float64) && PB.encode(e, 2, x.offset)
-    x.scaling_factor !== zero(Float64) && PB.encode(e, 3, x.scaling_factor)
-    !isempty(x.domain) && PB.encode(e, 5, x.domain)
-    x.scaling_was_exact != false && PB.encode(e, 6, x.scaling_was_exact)
-    x.integer_before_offset != zero(Int64) && PB.encode(e, 7, x.integer_before_offset)
-    x.integer_after_offset != zero(Int64) && PB.encode(e, 9, x.integer_after_offset)
-    x.integer_scaling_factor != zero(Int64) && PB.encode(e, 8, x.integer_scaling_factor)
-    return position(e.io) - initpos
-end
-function PB._encoded_size(x::CpObjectiveProto)
-    encoded_size = 0
-    !isempty(x.vars) && (encoded_size += PB._encoded_size(x.vars, 1))
-    !isempty(x.coeffs) && (encoded_size += PB._encoded_size(x.coeffs, 4))
-    x.offset !== zero(Float64) && (encoded_size += PB._encoded_size(x.offset, 2))
-    x.scaling_factor !== zero(Float64) && (encoded_size += PB._encoded_size(x.scaling_factor, 3))
-    !isempty(x.domain) && (encoded_size += PB._encoded_size(x.domain, 5))
-    x.scaling_was_exact != false && (encoded_size += PB._encoded_size(x.scaling_was_exact, 6))
-    x.integer_before_offset != zero(Int64) && (encoded_size += PB._encoded_size(x.integer_before_offset, 7))
-    x.integer_after_offset != zero(Int64) && (encoded_size += PB._encoded_size(x.integer_after_offset, 9))
-    x.integer_scaling_factor != zero(Int64) && (encoded_size += PB._encoded_size(x.integer_scaling_factor, 8))
-    return encoded_size
-end
-
-struct InverseConstraintProto
-    f_direct::Vector{Int32}
-    f_inverse::Vector{Int32}
-end
-PB.default_values(::Type{InverseConstraintProto}) = (;f_direct = Vector{Int32}(), f_inverse = Vector{Int32}())
-PB.field_numbers(::Type{InverseConstraintProto}) = (;f_direct = 1, f_inverse = 2)
-
-function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:InverseConstraintProto}, _endpos::Int=0, _group::Bool=false)
-    f_direct = PB.BufferedVector{Int32}()
-    f_inverse = PB.BufferedVector{Int32}()
-    while !PB.message_done(d, _endpos, _group)
-        field_number, wire_type = PB.decode_tag(d)
-        if field_number == 1
-            PB.decode!(d, wire_type, f_direct)
-        elseif field_number == 2
-            PB.decode!(d, wire_type, f_inverse)
-        else
-            Base.skip(d, wire_type)
-        end
-    end
-    return InverseConstraintProto(f_direct[], f_inverse[])
-end
-
-function PB.encode(e::PB.AbstractProtoEncoder, x::InverseConstraintProto)
-    initpos = position(e.io)
-    !isempty(x.f_direct) && PB.encode(e, 1, x.f_direct)
-    !isempty(x.f_inverse) && PB.encode(e, 2, x.f_inverse)
-    return position(e.io) - initpos
-end
-function PB._encoded_size(x::InverseConstraintProto)
-    encoded_size = 0
-    !isempty(x.f_direct) && (encoded_size += PB._encoded_size(x.f_direct, 1))
-    !isempty(x.f_inverse) && (encoded_size += PB._encoded_size(x.f_inverse, 2))
+    !isempty(x.real_vars) && (encoded_size += PB._encoded_size(x.real_vars, 3))
+    !isempty(x.real_values) && (encoded_size += PB._encoded_size(x.real_values, 4))
     return encoded_size
 end
 
@@ -504,6 +336,36 @@ end
 function PB._encoded_size(x::ListOfVariablesProto)
     encoded_size = 0
     !isempty(x.vars) && (encoded_size += PB._encoded_size(x.vars, 1))
+    return encoded_size
+end
+
+struct RealDomainProto
+    intervals::Vector{Float64}
+end
+PB.default_values(::Type{RealDomainProto}) = (;intervals = Vector{Float64}())
+PB.field_numbers(::Type{RealDomainProto}) = (;intervals = 1)
+
+function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:RealDomainProto}, _endpos::Int=0, _group::Bool=false)
+    intervals = PB.BufferedVector{Float64}()
+    while !PB.message_done(d, _endpos, _group)
+        field_number, wire_type = PB.decode_tag(d)
+        if field_number == 1
+            PB.decode!(d, wire_type, intervals)
+        else
+            Base.skip(d, wire_type)
+        end
+    end
+    return RealDomainProto(intervals[])
+end
+
+function PB.encode(e::PB.AbstractProtoEncoder, x::RealDomainProto)
+    initpos = position(e.io)
+    !isempty(x.intervals) && PB.encode(e, 1, x.intervals)
+    return position(e.io) - initpos
+end
+function PB._encoded_size(x::RealDomainProto)
+    encoded_size = 0
+    !isempty(x.intervals) && (encoded_size += PB._encoded_size(x.intervals, 1))
     return encoded_size
 end
 
@@ -724,6 +586,54 @@ end
 function PB._encoded_size(x::AllDifferentConstraintProto)
     encoded_size = 0
     !isempty(x.exprs) && (encoded_size += PB._encoded_size(x.exprs, 1))
+    return encoded_size
+end
+
+struct InverseConstraintProto
+    f_direct::Vector{Int32}
+    f_inverse::Vector{Int32}
+    f_expr_direct::Vector{LinearExpressionProto}
+    f_expr_inverse::Vector{LinearExpressionProto}
+end
+PB.default_values(::Type{InverseConstraintProto}) = (;f_direct = Vector{Int32}(), f_inverse = Vector{Int32}(), f_expr_direct = Vector{LinearExpressionProto}(), f_expr_inverse = Vector{LinearExpressionProto}())
+PB.field_numbers(::Type{InverseConstraintProto}) = (;f_direct = 1, f_inverse = 2, f_expr_direct = 3, f_expr_inverse = 4)
+
+function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:InverseConstraintProto}, _endpos::Int=0, _group::Bool=false)
+    f_direct = PB.BufferedVector{Int32}()
+    f_inverse = PB.BufferedVector{Int32}()
+    f_expr_direct = PB.BufferedVector{LinearExpressionProto}()
+    f_expr_inverse = PB.BufferedVector{LinearExpressionProto}()
+    while !PB.message_done(d, _endpos, _group)
+        field_number, wire_type = PB.decode_tag(d)
+        if field_number == 1
+            PB.decode!(d, wire_type, f_direct)
+        elseif field_number == 2
+            PB.decode!(d, wire_type, f_inverse)
+        elseif field_number == 3
+            PB.decode!(d, f_expr_direct)
+        elseif field_number == 4
+            PB.decode!(d, f_expr_inverse)
+        else
+            Base.skip(d, wire_type)
+        end
+    end
+    return InverseConstraintProto(f_direct[], f_inverse[], f_expr_direct[], f_expr_inverse[])
+end
+
+function PB.encode(e::PB.AbstractProtoEncoder, x::InverseConstraintProto)
+    initpos = position(e.io)
+    !isempty(x.f_direct) && PB.encode(e, 1, x.f_direct)
+    !isempty(x.f_inverse) && PB.encode(e, 2, x.f_inverse)
+    !isempty(x.f_expr_direct) && PB.encode(e, 3, x.f_expr_direct)
+    !isempty(x.f_expr_inverse) && PB.encode(e, 4, x.f_expr_inverse)
+    return position(e.io) - initpos
+end
+function PB._encoded_size(x::InverseConstraintProto)
+    encoded_size = 0
+    !isempty(x.f_direct) && (encoded_size += PB._encoded_size(x.f_direct, 1))
+    !isempty(x.f_inverse) && (encoded_size += PB._encoded_size(x.f_inverse, 2))
+    !isempty(x.f_expr_direct) && (encoded_size += PB._encoded_size(x.f_expr_direct, 3))
+    !isempty(x.f_expr_inverse) && (encoded_size += PB._encoded_size(x.f_expr_inverse, 4))
     return encoded_size
 end
 
@@ -1064,171 +974,177 @@ function PB._encoded_size(x::SymmetryProto)
     return encoded_size
 end
 
-struct CpSolverResponse
-    status::CpSolverStatus.T
-    solution::Vector{Int64}
-    objective_value::Float64
-    best_objective_bound::Float64
-    additional_solutions::Vector{CpSolverSolution}
-    tightened_variables::Vector{IntegerVariableProto}
-    sufficient_assumptions_for_infeasibility::Vector{Int32}
-    integer_objective::Union{Nothing,CpObjectiveProto}
-    inner_objective_lower_bound::Int64
-    num_integers::Int64
-    num_booleans::Int64
-    num_fixed_booleans::Int64
-    num_conflicts::Int64
-    num_branches::Int64
-    num_binary_propagations::Int64
-    num_integer_propagations::Int64
-    num_restarts::Int64
-    num_lp_iterations::Int64
-    wall_time::Float64
-    user_time::Float64
-    deterministic_time::Float64
-    gap_integral::Float64
-    solution_info::String
-    solve_log::String
+struct CpObjectiveProto
+    vars::Vector{Int32}
+    coeffs::Vector{Int64}
+    offset::Float64
+    scaling_factor::Float64
+    domain::Vector{Int64}
+    scaling_was_exact::Bool
+    integer_before_offset::Int64
+    integer_after_offset::Int64
+    integer_scaling_factor::Int64
+    real_domain::Union{Nothing,RealDomainProto}
 end
-PB.default_values(::Type{CpSolverResponse}) = (;status = CpSolverStatus.UNKNOWN, solution = Vector{Int64}(), objective_value = zero(Float64), best_objective_bound = zero(Float64), additional_solutions = Vector{CpSolverSolution}(), tightened_variables = Vector{IntegerVariableProto}(), sufficient_assumptions_for_infeasibility = Vector{Int32}(), integer_objective = nothing, inner_objective_lower_bound = zero(Int64), num_integers = zero(Int64), num_booleans = zero(Int64), num_fixed_booleans = zero(Int64), num_conflicts = zero(Int64), num_branches = zero(Int64), num_binary_propagations = zero(Int64), num_integer_propagations = zero(Int64), num_restarts = zero(Int64), num_lp_iterations = zero(Int64), wall_time = zero(Float64), user_time = zero(Float64), deterministic_time = zero(Float64), gap_integral = zero(Float64), solution_info = "", solve_log = "")
-PB.field_numbers(::Type{CpSolverResponse}) = (;status = 1, solution = 2, objective_value = 3, best_objective_bound = 4, additional_solutions = 27, tightened_variables = 21, sufficient_assumptions_for_infeasibility = 23, integer_objective = 28, inner_objective_lower_bound = 29, num_integers = 30, num_booleans = 10, num_fixed_booleans = 31, num_conflicts = 11, num_branches = 12, num_binary_propagations = 13, num_integer_propagations = 14, num_restarts = 24, num_lp_iterations = 25, wall_time = 15, user_time = 16, deterministic_time = 17, gap_integral = 22, solution_info = 20, solve_log = 26)
+PB.default_values(::Type{CpObjectiveProto}) = (;vars = Vector{Int32}(), coeffs = Vector{Int64}(), offset = zero(Float64), scaling_factor = zero(Float64), domain = Vector{Int64}(), scaling_was_exact = false, integer_before_offset = zero(Int64), integer_after_offset = zero(Int64), integer_scaling_factor = zero(Int64), real_domain = nothing)
+PB.field_numbers(::Type{CpObjectiveProto}) = (;vars = 1, coeffs = 4, offset = 2, scaling_factor = 3, domain = 5, scaling_was_exact = 6, integer_before_offset = 7, integer_after_offset = 9, integer_scaling_factor = 8, real_domain = 10)
 
-function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:CpSolverResponse}, _endpos::Int=0, _group::Bool=false)
-    status = CpSolverStatus.UNKNOWN
-    solution = PB.BufferedVector{Int64}()
-    objective_value = zero(Float64)
-    best_objective_bound = zero(Float64)
-    additional_solutions = PB.BufferedVector{CpSolverSolution}()
-    tightened_variables = PB.BufferedVector{IntegerVariableProto}()
-    sufficient_assumptions_for_infeasibility = PB.BufferedVector{Int32}()
-    integer_objective = Ref{Union{Nothing,CpObjectiveProto}}(nothing)
-    inner_objective_lower_bound = zero(Int64)
-    num_integers = zero(Int64)
-    num_booleans = zero(Int64)
-    num_fixed_booleans = zero(Int64)
-    num_conflicts = zero(Int64)
-    num_branches = zero(Int64)
-    num_binary_propagations = zero(Int64)
-    num_integer_propagations = zero(Int64)
-    num_restarts = zero(Int64)
-    num_lp_iterations = zero(Int64)
-    wall_time = zero(Float64)
-    user_time = zero(Float64)
-    deterministic_time = zero(Float64)
-    gap_integral = zero(Float64)
-    solution_info = ""
-    solve_log = ""
+function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:CpObjectiveProto}, _endpos::Int=0, _group::Bool=false)
+    vars = PB.BufferedVector{Int32}()
+    coeffs = PB.BufferedVector{Int64}()
+    offset = zero(Float64)
+    scaling_factor = zero(Float64)
+    domain = PB.BufferedVector{Int64}()
+    scaling_was_exact = false
+    integer_before_offset = zero(Int64)
+    integer_after_offset = zero(Int64)
+    integer_scaling_factor = zero(Int64)
+    real_domain = Ref{Union{Nothing,RealDomainProto}}(nothing)
     while !PB.message_done(d, _endpos, _group)
         field_number, wire_type = PB.decode_tag(d)
         if field_number == 1
-            status = PB.decode(d, CpSolverStatus.T)
-        elseif field_number == 2
-            PB.decode!(d, wire_type, solution)
-        elseif field_number == 3
-            objective_value = PB.decode(d, Float64)
+            PB.decode!(d, wire_type, vars)
         elseif field_number == 4
-            best_objective_bound = PB.decode(d, Float64)
-        elseif field_number == 27
-            PB.decode!(d, additional_solutions)
-        elseif field_number == 21
-            PB.decode!(d, tightened_variables)
-        elseif field_number == 23
-            PB.decode!(d, wire_type, sufficient_assumptions_for_infeasibility)
-        elseif field_number == 28
-            PB.decode!(d, integer_objective)
-        elseif field_number == 29
-            inner_objective_lower_bound = PB.decode(d, Int64)
-        elseif field_number == 30
-            num_integers = PB.decode(d, Int64)
+            PB.decode!(d, wire_type, coeffs)
+        elseif field_number == 2
+            offset = PB.decode(d, Float64)
+        elseif field_number == 3
+            scaling_factor = PB.decode(d, Float64)
+        elseif field_number == 5
+            PB.decode!(d, wire_type, domain)
+        elseif field_number == 6
+            scaling_was_exact = PB.decode(d, Bool)
+        elseif field_number == 7
+            integer_before_offset = PB.decode(d, Int64)
+        elseif field_number == 9
+            integer_after_offset = PB.decode(d, Int64)
+        elseif field_number == 8
+            integer_scaling_factor = PB.decode(d, Int64)
         elseif field_number == 10
-            num_booleans = PB.decode(d, Int64)
-        elseif field_number == 31
-            num_fixed_booleans = PB.decode(d, Int64)
-        elseif field_number == 11
-            num_conflicts = PB.decode(d, Int64)
-        elseif field_number == 12
-            num_branches = PB.decode(d, Int64)
-        elseif field_number == 13
-            num_binary_propagations = PB.decode(d, Int64)
-        elseif field_number == 14
-            num_integer_propagations = PB.decode(d, Int64)
-        elseif field_number == 24
-            num_restarts = PB.decode(d, Int64)
-        elseif field_number == 25
-            num_lp_iterations = PB.decode(d, Int64)
-        elseif field_number == 15
-            wall_time = PB.decode(d, Float64)
-        elseif field_number == 16
-            user_time = PB.decode(d, Float64)
-        elseif field_number == 17
-            deterministic_time = PB.decode(d, Float64)
-        elseif field_number == 22
-            gap_integral = PB.decode(d, Float64)
-        elseif field_number == 20
-            solution_info = PB.decode(d, String)
-        elseif field_number == 26
-            solve_log = PB.decode(d, String)
+            PB.decode!(d, real_domain)
         else
             Base.skip(d, wire_type)
         end
     end
-    return CpSolverResponse(status, solution[], objective_value, best_objective_bound, additional_solutions[], tightened_variables[], sufficient_assumptions_for_infeasibility[], integer_objective[], inner_objective_lower_bound, num_integers, num_booleans, num_fixed_booleans, num_conflicts, num_branches, num_binary_propagations, num_integer_propagations, num_restarts, num_lp_iterations, wall_time, user_time, deterministic_time, gap_integral, solution_info, solve_log)
+    return CpObjectiveProto(vars[], coeffs[], offset, scaling_factor, domain[], scaling_was_exact, integer_before_offset, integer_after_offset, integer_scaling_factor, real_domain[])
 end
 
-function PB.encode(e::PB.AbstractProtoEncoder, x::CpSolverResponse)
+function PB.encode(e::PB.AbstractProtoEncoder, x::CpObjectiveProto)
     initpos = position(e.io)
-    x.status != CpSolverStatus.UNKNOWN && PB.encode(e, 1, x.status)
-    !isempty(x.solution) && PB.encode(e, 2, x.solution)
-    x.objective_value !== zero(Float64) && PB.encode(e, 3, x.objective_value)
-    x.best_objective_bound !== zero(Float64) && PB.encode(e, 4, x.best_objective_bound)
-    !isempty(x.additional_solutions) && PB.encode(e, 27, x.additional_solutions)
-    !isempty(x.tightened_variables) && PB.encode(e, 21, x.tightened_variables)
-    !isempty(x.sufficient_assumptions_for_infeasibility) && PB.encode(e, 23, x.sufficient_assumptions_for_infeasibility)
-    !isnothing(x.integer_objective) && PB.encode(e, 28, x.integer_objective)
-    x.inner_objective_lower_bound != zero(Int64) && PB.encode(e, 29, x.inner_objective_lower_bound)
-    x.num_integers != zero(Int64) && PB.encode(e, 30, x.num_integers)
-    x.num_booleans != zero(Int64) && PB.encode(e, 10, x.num_booleans)
-    x.num_fixed_booleans != zero(Int64) && PB.encode(e, 31, x.num_fixed_booleans)
-    x.num_conflicts != zero(Int64) && PB.encode(e, 11, x.num_conflicts)
-    x.num_branches != zero(Int64) && PB.encode(e, 12, x.num_branches)
-    x.num_binary_propagations != zero(Int64) && PB.encode(e, 13, x.num_binary_propagations)
-    x.num_integer_propagations != zero(Int64) && PB.encode(e, 14, x.num_integer_propagations)
-    x.num_restarts != zero(Int64) && PB.encode(e, 24, x.num_restarts)
-    x.num_lp_iterations != zero(Int64) && PB.encode(e, 25, x.num_lp_iterations)
-    x.wall_time !== zero(Float64) && PB.encode(e, 15, x.wall_time)
-    x.user_time !== zero(Float64) && PB.encode(e, 16, x.user_time)
-    x.deterministic_time !== zero(Float64) && PB.encode(e, 17, x.deterministic_time)
-    x.gap_integral !== zero(Float64) && PB.encode(e, 22, x.gap_integral)
-    !isempty(x.solution_info) && PB.encode(e, 20, x.solution_info)
-    !isempty(x.solve_log) && PB.encode(e, 26, x.solve_log)
+    !isempty(x.vars) && PB.encode(e, 1, x.vars)
+    !isempty(x.coeffs) && PB.encode(e, 4, x.coeffs)
+    x.offset !== zero(Float64) && PB.encode(e, 2, x.offset)
+    x.scaling_factor !== zero(Float64) && PB.encode(e, 3, x.scaling_factor)
+    !isempty(x.domain) && PB.encode(e, 5, x.domain)
+    x.scaling_was_exact != false && PB.encode(e, 6, x.scaling_was_exact)
+    x.integer_before_offset != zero(Int64) && PB.encode(e, 7, x.integer_before_offset)
+    x.integer_after_offset != zero(Int64) && PB.encode(e, 9, x.integer_after_offset)
+    x.integer_scaling_factor != zero(Int64) && PB.encode(e, 8, x.integer_scaling_factor)
+    !isnothing(x.real_domain) && PB.encode(e, 10, x.real_domain)
     return position(e.io) - initpos
 end
-function PB._encoded_size(x::CpSolverResponse)
+function PB._encoded_size(x::CpObjectiveProto)
     encoded_size = 0
-    x.status != CpSolverStatus.UNKNOWN && (encoded_size += PB._encoded_size(x.status, 1))
-    !isempty(x.solution) && (encoded_size += PB._encoded_size(x.solution, 2))
-    x.objective_value !== zero(Float64) && (encoded_size += PB._encoded_size(x.objective_value, 3))
-    x.best_objective_bound !== zero(Float64) && (encoded_size += PB._encoded_size(x.best_objective_bound, 4))
-    !isempty(x.additional_solutions) && (encoded_size += PB._encoded_size(x.additional_solutions, 27))
-    !isempty(x.tightened_variables) && (encoded_size += PB._encoded_size(x.tightened_variables, 21))
-    !isempty(x.sufficient_assumptions_for_infeasibility) && (encoded_size += PB._encoded_size(x.sufficient_assumptions_for_infeasibility, 23))
-    !isnothing(x.integer_objective) && (encoded_size += PB._encoded_size(x.integer_objective, 28))
-    x.inner_objective_lower_bound != zero(Int64) && (encoded_size += PB._encoded_size(x.inner_objective_lower_bound, 29))
-    x.num_integers != zero(Int64) && (encoded_size += PB._encoded_size(x.num_integers, 30))
-    x.num_booleans != zero(Int64) && (encoded_size += PB._encoded_size(x.num_booleans, 10))
-    x.num_fixed_booleans != zero(Int64) && (encoded_size += PB._encoded_size(x.num_fixed_booleans, 31))
-    x.num_conflicts != zero(Int64) && (encoded_size += PB._encoded_size(x.num_conflicts, 11))
-    x.num_branches != zero(Int64) && (encoded_size += PB._encoded_size(x.num_branches, 12))
-    x.num_binary_propagations != zero(Int64) && (encoded_size += PB._encoded_size(x.num_binary_propagations, 13))
-    x.num_integer_propagations != zero(Int64) && (encoded_size += PB._encoded_size(x.num_integer_propagations, 14))
-    x.num_restarts != zero(Int64) && (encoded_size += PB._encoded_size(x.num_restarts, 24))
-    x.num_lp_iterations != zero(Int64) && (encoded_size += PB._encoded_size(x.num_lp_iterations, 25))
-    x.wall_time !== zero(Float64) && (encoded_size += PB._encoded_size(x.wall_time, 15))
-    x.user_time !== zero(Float64) && (encoded_size += PB._encoded_size(x.user_time, 16))
-    x.deterministic_time !== zero(Float64) && (encoded_size += PB._encoded_size(x.deterministic_time, 17))
-    x.gap_integral !== zero(Float64) && (encoded_size += PB._encoded_size(x.gap_integral, 22))
-    !isempty(x.solution_info) && (encoded_size += PB._encoded_size(x.solution_info, 20))
-    !isempty(x.solve_log) && (encoded_size += PB._encoded_size(x.solve_log, 26))
+    !isempty(x.vars) && (encoded_size += PB._encoded_size(x.vars, 1))
+    !isempty(x.coeffs) && (encoded_size += PB._encoded_size(x.coeffs, 4))
+    x.offset !== zero(Float64) && (encoded_size += PB._encoded_size(x.offset, 2))
+    x.scaling_factor !== zero(Float64) && (encoded_size += PB._encoded_size(x.scaling_factor, 3))
+    !isempty(x.domain) && (encoded_size += PB._encoded_size(x.domain, 5))
+    x.scaling_was_exact != false && (encoded_size += PB._encoded_size(x.scaling_was_exact, 6))
+    x.integer_before_offset != zero(Int64) && (encoded_size += PB._encoded_size(x.integer_before_offset, 7))
+    x.integer_after_offset != zero(Int64) && (encoded_size += PB._encoded_size(x.integer_after_offset, 9))
+    x.integer_scaling_factor != zero(Int64) && (encoded_size += PB._encoded_size(x.integer_scaling_factor, 8))
+    !isnothing(x.real_domain) && (encoded_size += PB._encoded_size(x.real_domain, 10))
+    return encoded_size
+end
+
+struct LinearConstraintProto
+    vars::Vector{Int32}
+    coeffs::Vector{Int64}
+    domain::Vector{Int64}
+    real_domain::Union{Nothing,RealDomainProto}
+end
+PB.default_values(::Type{LinearConstraintProto}) = (;vars = Vector{Int32}(), coeffs = Vector{Int64}(), domain = Vector{Int64}(), real_domain = nothing)
+PB.field_numbers(::Type{LinearConstraintProto}) = (;vars = 1, coeffs = 2, domain = 3, real_domain = 4)
+
+function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:LinearConstraintProto}, _endpos::Int=0, _group::Bool=false)
+    vars = PB.BufferedVector{Int32}()
+    coeffs = PB.BufferedVector{Int64}()
+    domain = PB.BufferedVector{Int64}()
+    real_domain = Ref{Union{Nothing,RealDomainProto}}(nothing)
+    while !PB.message_done(d, _endpos, _group)
+        field_number, wire_type = PB.decode_tag(d)
+        if field_number == 1
+            PB.decode!(d, wire_type, vars)
+        elseif field_number == 2
+            PB.decode!(d, wire_type, coeffs)
+        elseif field_number == 3
+            PB.decode!(d, wire_type, domain)
+        elseif field_number == 4
+            PB.decode!(d, real_domain)
+        else
+            Base.skip(d, wire_type)
+        end
+    end
+    return LinearConstraintProto(vars[], coeffs[], domain[], real_domain[])
+end
+
+function PB.encode(e::PB.AbstractProtoEncoder, x::LinearConstraintProto)
+    initpos = position(e.io)
+    !isempty(x.vars) && PB.encode(e, 1, x.vars)
+    !isempty(x.coeffs) && PB.encode(e, 2, x.coeffs)
+    !isempty(x.domain) && PB.encode(e, 3, x.domain)
+    !isnothing(x.real_domain) && PB.encode(e, 4, x.real_domain)
+    return position(e.io) - initpos
+end
+function PB._encoded_size(x::LinearConstraintProto)
+    encoded_size = 0
+    !isempty(x.vars) && (encoded_size += PB._encoded_size(x.vars, 1))
+    !isempty(x.coeffs) && (encoded_size += PB._encoded_size(x.coeffs, 2))
+    !isempty(x.domain) && (encoded_size += PB._encoded_size(x.domain, 3))
+    !isnothing(x.real_domain) && (encoded_size += PB._encoded_size(x.real_domain, 4))
+    return encoded_size
+end
+
+struct IntegerVariableProto
+    name::String
+    domain::Vector{Int64}
+    real_domain::Union{Nothing,RealDomainProto}
+end
+PB.default_values(::Type{IntegerVariableProto}) = (;name = "", domain = Vector{Int64}(), real_domain = nothing)
+PB.field_numbers(::Type{IntegerVariableProto}) = (;name = 1, domain = 2, real_domain = 3)
+
+function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:IntegerVariableProto}, _endpos::Int=0, _group::Bool=false)
+    name = ""
+    domain = PB.BufferedVector{Int64}()
+    real_domain = Ref{Union{Nothing,RealDomainProto}}(nothing)
+    while !PB.message_done(d, _endpos, _group)
+        field_number, wire_type = PB.decode_tag(d)
+        if field_number == 1
+            name = PB.decode(d, String)
+        elseif field_number == 2
+            PB.decode!(d, wire_type, domain)
+        elseif field_number == 3
+            PB.decode!(d, real_domain)
+        else
+            Base.skip(d, wire_type)
+        end
+    end
+    return IntegerVariableProto(name, domain[], real_domain[])
+end
+
+function PB.encode(e::PB.AbstractProtoEncoder, x::IntegerVariableProto)
+    initpos = position(e.io)
+    !isempty(x.name) && PB.encode(e, 1, x.name)
+    !isempty(x.domain) && PB.encode(e, 2, x.domain)
+    !isnothing(x.real_domain) && PB.encode(e, 3, x.real_domain)
+    return position(e.io) - initpos
+end
+function PB._encoded_size(x::IntegerVariableProto)
+    encoded_size = 0
+    !isempty(x.name) && (encoded_size += PB._encoded_size(x.name, 1))
+    !isempty(x.domain) && (encoded_size += PB._encoded_size(x.domain, 2))
+    !isnothing(x.real_domain) && (encoded_size += PB._encoded_size(x.real_domain, 3))
     return encoded_size
 end
 
@@ -1337,6 +1253,180 @@ function PB._encoded_size(x::RoutesConstraintProto)
     !isempty(x.demands) && (encoded_size += PB._encoded_size(x.demands, 4))
     x.capacity != zero(Int64) && (encoded_size += PB._encoded_size(x.capacity, 5))
     !isempty(x.dimensions) && (encoded_size += PB._encoded_size(x.dimensions, 6))
+    return encoded_size
+end
+
+struct CpSolverResponse
+    status::CpSolverStatus.T
+    solution::Vector{Int64}
+    objective_value::Float64
+    best_objective_bound::Float64
+    additional_solutions::Vector{CpSolverSolution}
+    tightened_variables::Vector{IntegerVariableProto}
+    sufficient_assumptions_for_infeasibility::Vector{Int32}
+    integer_objective::Union{Nothing,CpObjectiveProto}
+    inner_objective_lower_bound::Int64
+    inner_objective_value::Int64
+    num_integers::Int64
+    num_booleans::Int64
+    num_fixed_booleans::Int64
+    num_conflicts::Int64
+    num_branches::Int64
+    num_binary_propagations::Int64
+    num_integer_propagations::Int64
+    num_restarts::Int64
+    num_lp_iterations::Int64
+    wall_time::Float64
+    user_time::Float64
+    deterministic_time::Float64
+    gap_integral::Float64
+    solution_info::String
+    solve_log::String
+end
+PB.default_values(::Type{CpSolverResponse}) = (;status = CpSolverStatus.UNKNOWN, solution = Vector{Int64}(), objective_value = zero(Float64), best_objective_bound = zero(Float64), additional_solutions = Vector{CpSolverSolution}(), tightened_variables = Vector{IntegerVariableProto}(), sufficient_assumptions_for_infeasibility = Vector{Int32}(), integer_objective = nothing, inner_objective_lower_bound = zero(Int64), inner_objective_value = zero(Int64), num_integers = zero(Int64), num_booleans = zero(Int64), num_fixed_booleans = zero(Int64), num_conflicts = zero(Int64), num_branches = zero(Int64), num_binary_propagations = zero(Int64), num_integer_propagations = zero(Int64), num_restarts = zero(Int64), num_lp_iterations = zero(Int64), wall_time = zero(Float64), user_time = zero(Float64), deterministic_time = zero(Float64), gap_integral = zero(Float64), solution_info = "", solve_log = "")
+PB.field_numbers(::Type{CpSolverResponse}) = (;status = 1, solution = 2, objective_value = 3, best_objective_bound = 4, additional_solutions = 27, tightened_variables = 21, sufficient_assumptions_for_infeasibility = 23, integer_objective = 28, inner_objective_lower_bound = 29, inner_objective_value = 32, num_integers = 30, num_booleans = 10, num_fixed_booleans = 31, num_conflicts = 11, num_branches = 12, num_binary_propagations = 13, num_integer_propagations = 14, num_restarts = 24, num_lp_iterations = 25, wall_time = 15, user_time = 16, deterministic_time = 17, gap_integral = 22, solution_info = 20, solve_log = 26)
+
+function PB.decode(d::PB.AbstractProtoDecoder, ::Type{<:CpSolverResponse}, _endpos::Int=0, _group::Bool=false)
+    status = CpSolverStatus.UNKNOWN
+    solution = PB.BufferedVector{Int64}()
+    objective_value = zero(Float64)
+    best_objective_bound = zero(Float64)
+    additional_solutions = PB.BufferedVector{CpSolverSolution}()
+    tightened_variables = PB.BufferedVector{IntegerVariableProto}()
+    sufficient_assumptions_for_infeasibility = PB.BufferedVector{Int32}()
+    integer_objective = Ref{Union{Nothing,CpObjectiveProto}}(nothing)
+    inner_objective_lower_bound = zero(Int64)
+    inner_objective_value = zero(Int64)
+    num_integers = zero(Int64)
+    num_booleans = zero(Int64)
+    num_fixed_booleans = zero(Int64)
+    num_conflicts = zero(Int64)
+    num_branches = zero(Int64)
+    num_binary_propagations = zero(Int64)
+    num_integer_propagations = zero(Int64)
+    num_restarts = zero(Int64)
+    num_lp_iterations = zero(Int64)
+    wall_time = zero(Float64)
+    user_time = zero(Float64)
+    deterministic_time = zero(Float64)
+    gap_integral = zero(Float64)
+    solution_info = ""
+    solve_log = ""
+    while !PB.message_done(d, _endpos, _group)
+        field_number, wire_type = PB.decode_tag(d)
+        if field_number == 1
+            status = PB.decode(d, CpSolverStatus.T)
+        elseif field_number == 2
+            PB.decode!(d, wire_type, solution)
+        elseif field_number == 3
+            objective_value = PB.decode(d, Float64)
+        elseif field_number == 4
+            best_objective_bound = PB.decode(d, Float64)
+        elseif field_number == 27
+            PB.decode!(d, additional_solutions)
+        elseif field_number == 21
+            PB.decode!(d, tightened_variables)
+        elseif field_number == 23
+            PB.decode!(d, wire_type, sufficient_assumptions_for_infeasibility)
+        elseif field_number == 28
+            PB.decode!(d, integer_objective)
+        elseif field_number == 29
+            inner_objective_lower_bound = PB.decode(d, Int64)
+        elseif field_number == 32
+            inner_objective_value = PB.decode(d, Int64)
+        elseif field_number == 30
+            num_integers = PB.decode(d, Int64)
+        elseif field_number == 10
+            num_booleans = PB.decode(d, Int64)
+        elseif field_number == 31
+            num_fixed_booleans = PB.decode(d, Int64)
+        elseif field_number == 11
+            num_conflicts = PB.decode(d, Int64)
+        elseif field_number == 12
+            num_branches = PB.decode(d, Int64)
+        elseif field_number == 13
+            num_binary_propagations = PB.decode(d, Int64)
+        elseif field_number == 14
+            num_integer_propagations = PB.decode(d, Int64)
+        elseif field_number == 24
+            num_restarts = PB.decode(d, Int64)
+        elseif field_number == 25
+            num_lp_iterations = PB.decode(d, Int64)
+        elseif field_number == 15
+            wall_time = PB.decode(d, Float64)
+        elseif field_number == 16
+            user_time = PB.decode(d, Float64)
+        elseif field_number == 17
+            deterministic_time = PB.decode(d, Float64)
+        elseif field_number == 22
+            gap_integral = PB.decode(d, Float64)
+        elseif field_number == 20
+            solution_info = PB.decode(d, String)
+        elseif field_number == 26
+            solve_log = PB.decode(d, String)
+        else
+            Base.skip(d, wire_type)
+        end
+    end
+    return CpSolverResponse(status, solution[], objective_value, best_objective_bound, additional_solutions[], tightened_variables[], sufficient_assumptions_for_infeasibility[], integer_objective[], inner_objective_lower_bound, inner_objective_value, num_integers, num_booleans, num_fixed_booleans, num_conflicts, num_branches, num_binary_propagations, num_integer_propagations, num_restarts, num_lp_iterations, wall_time, user_time, deterministic_time, gap_integral, solution_info, solve_log)
+end
+
+function PB.encode(e::PB.AbstractProtoEncoder, x::CpSolverResponse)
+    initpos = position(e.io)
+    x.status != CpSolverStatus.UNKNOWN && PB.encode(e, 1, x.status)
+    !isempty(x.solution) && PB.encode(e, 2, x.solution)
+    x.objective_value !== zero(Float64) && PB.encode(e, 3, x.objective_value)
+    x.best_objective_bound !== zero(Float64) && PB.encode(e, 4, x.best_objective_bound)
+    !isempty(x.additional_solutions) && PB.encode(e, 27, x.additional_solutions)
+    !isempty(x.tightened_variables) && PB.encode(e, 21, x.tightened_variables)
+    !isempty(x.sufficient_assumptions_for_infeasibility) && PB.encode(e, 23, x.sufficient_assumptions_for_infeasibility)
+    !isnothing(x.integer_objective) && PB.encode(e, 28, x.integer_objective)
+    x.inner_objective_lower_bound != zero(Int64) && PB.encode(e, 29, x.inner_objective_lower_bound)
+    x.inner_objective_value != zero(Int64) && PB.encode(e, 32, x.inner_objective_value)
+    x.num_integers != zero(Int64) && PB.encode(e, 30, x.num_integers)
+    x.num_booleans != zero(Int64) && PB.encode(e, 10, x.num_booleans)
+    x.num_fixed_booleans != zero(Int64) && PB.encode(e, 31, x.num_fixed_booleans)
+    x.num_conflicts != zero(Int64) && PB.encode(e, 11, x.num_conflicts)
+    x.num_branches != zero(Int64) && PB.encode(e, 12, x.num_branches)
+    x.num_binary_propagations != zero(Int64) && PB.encode(e, 13, x.num_binary_propagations)
+    x.num_integer_propagations != zero(Int64) && PB.encode(e, 14, x.num_integer_propagations)
+    x.num_restarts != zero(Int64) && PB.encode(e, 24, x.num_restarts)
+    x.num_lp_iterations != zero(Int64) && PB.encode(e, 25, x.num_lp_iterations)
+    x.wall_time !== zero(Float64) && PB.encode(e, 15, x.wall_time)
+    x.user_time !== zero(Float64) && PB.encode(e, 16, x.user_time)
+    x.deterministic_time !== zero(Float64) && PB.encode(e, 17, x.deterministic_time)
+    x.gap_integral !== zero(Float64) && PB.encode(e, 22, x.gap_integral)
+    !isempty(x.solution_info) && PB.encode(e, 20, x.solution_info)
+    !isempty(x.solve_log) && PB.encode(e, 26, x.solve_log)
+    return position(e.io) - initpos
+end
+function PB._encoded_size(x::CpSolverResponse)
+    encoded_size = 0
+    x.status != CpSolverStatus.UNKNOWN && (encoded_size += PB._encoded_size(x.status, 1))
+    !isempty(x.solution) && (encoded_size += PB._encoded_size(x.solution, 2))
+    x.objective_value !== zero(Float64) && (encoded_size += PB._encoded_size(x.objective_value, 3))
+    x.best_objective_bound !== zero(Float64) && (encoded_size += PB._encoded_size(x.best_objective_bound, 4))
+    !isempty(x.additional_solutions) && (encoded_size += PB._encoded_size(x.additional_solutions, 27))
+    !isempty(x.tightened_variables) && (encoded_size += PB._encoded_size(x.tightened_variables, 21))
+    !isempty(x.sufficient_assumptions_for_infeasibility) && (encoded_size += PB._encoded_size(x.sufficient_assumptions_for_infeasibility, 23))
+    !isnothing(x.integer_objective) && (encoded_size += PB._encoded_size(x.integer_objective, 28))
+    x.inner_objective_lower_bound != zero(Int64) && (encoded_size += PB._encoded_size(x.inner_objective_lower_bound, 29))
+    x.inner_objective_value != zero(Int64) && (encoded_size += PB._encoded_size(x.inner_objective_value, 32))
+    x.num_integers != zero(Int64) && (encoded_size += PB._encoded_size(x.num_integers, 30))
+    x.num_booleans != zero(Int64) && (encoded_size += PB._encoded_size(x.num_booleans, 10))
+    x.num_fixed_booleans != zero(Int64) && (encoded_size += PB._encoded_size(x.num_fixed_booleans, 31))
+    x.num_conflicts != zero(Int64) && (encoded_size += PB._encoded_size(x.num_conflicts, 11))
+    x.num_branches != zero(Int64) && (encoded_size += PB._encoded_size(x.num_branches, 12))
+    x.num_binary_propagations != zero(Int64) && (encoded_size += PB._encoded_size(x.num_binary_propagations, 13))
+    x.num_integer_propagations != zero(Int64) && (encoded_size += PB._encoded_size(x.num_integer_propagations, 14))
+    x.num_restarts != zero(Int64) && (encoded_size += PB._encoded_size(x.num_restarts, 24))
+    x.num_lp_iterations != zero(Int64) && (encoded_size += PB._encoded_size(x.num_lp_iterations, 25))
+    x.wall_time !== zero(Float64) && (encoded_size += PB._encoded_size(x.wall_time, 15))
+    x.user_time !== zero(Float64) && (encoded_size += PB._encoded_size(x.user_time, 16))
+    x.deterministic_time !== zero(Float64) && (encoded_size += PB._encoded_size(x.deterministic_time, 17))
+    x.gap_integral !== zero(Float64) && (encoded_size += PB._encoded_size(x.gap_integral, 22))
+    !isempty(x.solution_info) && (encoded_size += PB._encoded_size(x.solution_info, 20))
+    !isempty(x.solve_log) && (encoded_size += PB._encoded_size(x.solve_log, 26))
     return encoded_size
 end
 

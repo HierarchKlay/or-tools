@@ -47,6 +47,7 @@ or_cc_library(
         "//ortools/util:sorted_interval_list",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:int128",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/types:span",
@@ -768,6 +769,7 @@ or_cc_library(
         "@abseil-cpp//absl/flags:flag",
         "@abseil-cpp//absl/functional:function_ref",
         "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/numeric:int128",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
         "@protobuf",
@@ -874,6 +876,7 @@ or_cc_library(
         ":util",
         "//ortools/base:types",
         "//ortools/port:proto_utils",
+        "//ortools/util:full_precision_inequalities",
         "//ortools/util:saturated_arithmetic",
         "//ortools/util:sorted_interval_list",
         "@abseil-cpp//absl/algorithm:container",
@@ -900,6 +903,111 @@ or_cc_test(
         "//ortools/base:types",
         "@abseil-cpp//absl/log:check",
         "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "continuous_domain_propagation",
+    srcs = ["continuous_domain_propagation.cc"],
+    hdrs = ["continuous_domain_propagation.h"],
+    copts = SAFE_FP_CODE,
+    textual_hdrs = [
+        "continuous_lookup_presolve.inc",
+        "continuous_scheduling_presolve.inc",
+    ],
+    deps = [
+        ":cp_model_cc_proto",
+        ":cp_model_utils",
+        "//ortools/util:sorted_interval_list",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_library(
+    name = "continuous_presolve",
+    srcs = ["continuous_presolve.cc"],
+    hdrs = ["continuous_presolve.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":cp_model_cc_proto",
+        ":cp_model_checker",
+        ":cp_model_presolve",
+        ":model",
+        ":presolve_context",
+        ":sat_parameters_cc_proto",
+        "//ortools/util:sorted_interval_list",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+    ],
+)
+
+or_cc_binary(
+    name = "continuous_presolve_main",
+    srcs = ["continuous_presolve_main.cc"],
+    deps = [
+        ":continuous_presolve",
+        ":cp_model_cc_proto",
+        "@protobuf",
+    ],
+)
+
+or_cc_test(
+    name = "continuous_presolve_test",
+    size = "small",
+    srcs = ["continuous_presolve_test.cc"],
+    deps = [
+        ":continuous_presolve",
+        ":cp_model_cc_proto",
+        ":cp_model_checker",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "continuous_global_presolve_test",
+    size = "small",
+    srcs = ["continuous_global_presolve_test.cc"],
+    deps = [
+        ":continuous_presolve",
+        ":cp_model_cc_proto",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "continuous_lookup_presolve_test",
+    size = "small",
+    srcs = ["continuous_lookup_presolve_test.cc"],
+    deps = [
+        ":continuous_presolve",
+        ":cp_model_cc_proto",
+        "//ortools/base:gmock_main",
+        "@protobuf",
+    ],
+)
+
+or_cc_test(
+    name = "continuous_scheduling_presolve_test",
+    size = "small",
+    srcs = ["continuous_scheduling_presolve_test.cc"],
+    deps = [
+        ":continuous_presolve",
+        ":cp_model_cc_proto",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_test(
+    name = "mixed_domain_validation_test",
+    size = "small",
+    srcs = ["mixed_domain_validation_test.cc"],
+    deps = [
+        ":cp_model_cc_proto",
+        ":cp_model_checker",
+        ":cp_model_utils",
+        ":sat_parameters_cc_proto",
+        "//ortools/base:gmock_main",
+        "//ortools/base:parse_test_proto",
     ],
 )
 
@@ -1553,6 +1661,7 @@ or_cc_library(
     srcs = ["presolve_context.cc"],
     hdrs = ["presolve_context.h"],
     deps = [
+        ":continuous_domain_propagation",
         ":cp_model_canonical_checker",
         ":cp_model_cc_proto",
         ":cp_model_checker",
@@ -1576,6 +1685,7 @@ or_cc_library(
         "//ortools/util:affine_relation",
         "//ortools/util:bitset",
         "//ortools/util:deterministic_time",
+        "//ortools/util:full_precision_inequalities",
         "//ortools/util:logging",
         "//ortools/util:saturated_arithmetic",
         "//ortools/util:sorted_interval_list",
@@ -1804,8 +1914,10 @@ or_cc_library(
         ":cp_model_canonical_checker",
         ":cp_model_cc_proto",
         ":cp_model_checker",
+        ":cp_model_copy",
         ":cp_model_expand",
         ":cp_model_mapping",
+        ":cp_model_postsolve",
         ":cp_model_symmetries",
         ":cp_model_utils",
         ":diffn_util",
@@ -1878,6 +1990,7 @@ or_cc_test(
         ":cp_model_canonical_checker",
         ":cp_model_cc_proto",
         ":cp_model_checker",
+        ":cp_model_copy",
         ":cp_model_presolve",
         ":cp_model_solver",
         ":cp_model_utils",

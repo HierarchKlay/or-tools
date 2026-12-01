@@ -3209,6 +3209,10 @@ FeasibilityStatus MaybeExpandAllDiff(
 }  // namespace
 
 FeasibilityStatus ExpandCpModel(PresolveContext* context) {
+  // The integer encodings introduced here enumerate values or remove open
+  // boundaries by stepping to the next integer. Mixed presolve propagates
+  // and retains these global constraints directly.
+  if (context->UsesDomainPropagation()) return kOk;
   if (context->params().disable_constraint_expansion()) return kOk;
 
   // None of the functions here need to be run twice. This is because we never

@@ -27,6 +27,8 @@ namespace sat {
 // simpler constraints.
 // This is different from PresolveCpModel() as there is no reduction or
 // simplification of the model. Furthermore, this expansion is mandatory.
+// Continuous-domain presolve retains globals for direct propagation and
+// therefore does not introduce their integer search encodings here.
 FeasibilityStatus ExpandCpModel(PresolveContext* context);
 
 // Linear constraints with a complex rhs need to be expanded at the end of the

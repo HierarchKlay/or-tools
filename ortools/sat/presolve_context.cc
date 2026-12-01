@@ -45,6 +45,7 @@
 #include "google/protobuf/repeated_ptr_field.h"
 #include "ortools/base/types.h"
 #include "ortools/port/proto_utils.h"
+#include "ortools/sat/continuous_domain_propagation.h"
 #include "ortools/sat/cp_model.pb.h"
 #include "ortools/sat/cp_model_canonical_checker.h"
 #include "ortools/sat/cp_model_checker.h"
@@ -62,6 +63,7 @@
 #include "ortools/util/affine_relation.h"
 #include "ortools/util/bitset.h"
 #include "ortools/util/deterministic_time.h"
+#include "ortools/util/full_precision_inequalities.h"
 #include "ortools/util/logging.h"
 #include "ortools/util/saturated_arithmetic.h"
 #include "ortools/util/sorted_interval_list.h"
@@ -380,6 +382,13 @@ bool PresolveContext::AddNeverSeenBeforeImplication(int a, int b) {
 
 // b => x in [lb, ub].
 void PresolveContext::AddImplyInDomain(int b, int x, const Domain& domain) {
+  if (DomainOf(x).IsReal() && !domain.IsReal()) {
+    LinearExpressionProto expr;
+    expr.add_vars(x);
+    expr.add_coeffs(1);
+    AddImplyInDomain(b, expr, domain);
+    return;
+  }
   const Domain restricted = domain.IntersectionWith(DomainOf(x));
   AddConstraint([b, x, &restricted](ConstraintProto* new_ct) {
     // Doing it like this seems to use slightly less memory.
@@ -394,6 +403,36 @@ void PresolveContext::AddImplyInDomain(int b, int x, const Domain& domain) {
 
 void PresolveContext::AddImplyInDomain(int b, const LinearExpressionProto& expr,
                                        const Domain& domain) {
+  if (UsesDomainPropagation() || domain.IsReal()) {
+    LinearExpressionProto terms = expr;
+    bool has_real_var = false;
+    for (const int v : expr.vars()) has_real_var |= DomainOf(v).IsReal();
+    Domain rhs = domain;
+    if (has_real_var && !domain.IsReal()) {
+      if (domain.IsEmpty()) {
+        rhs = Domain::FromRealIntervals({});
+      } else {
+        // Membership in an integer interval union requires lattice points
+        // even when the tested expression is real. Keep an integral witness.
+        terms.add_vars(NewIntVar(domain));
+        terms.add_coeffs(-1);
+        rhs = Domain::FromRealIntervals({{0, 0}});
+      }
+    }
+    if (expr.offset() != 0) {
+      // Avoid rounding a fractional RHS endpoint when shifting by an integer.
+      terms.add_vars(GetTrueLiteral());
+      terms.add_coeffs(expr.offset());
+    }
+    AddConstraint([&](ConstraintProto* ct) {
+      ct->add_enforcement_literal(b);
+      auto* row = ct->mutable_linear();
+      *row->mutable_vars() = terms.vars();
+      *row->mutable_coeffs() = terms.coeffs();
+      FillDomainInProto(rhs, row);
+    });
+    return;
+  }
   const int new_c = AddConstraint([b, &expr, &domain](ConstraintProto* new_ct) {
     new_ct->mutable_enforcement_literal()->resize(1, b);
     LinearConstraintProto* mutable_linear = new_ct->mutable_linear();
@@ -417,7 +456,8 @@ bool PresolveContext::IsFixed(int ref) const {
 bool PresolveContext::CanBeUsedAsLiteral(int ref) const {
   const int var = PositiveRef(ref);
   DCHECK_LT(var, domains_.size());
-  return domains_[var].Min() >= 0 && domains_[var].Max() <= 1;
+  return !domains_[var].IsReal() && domains_[var].Min() >= 0 &&
+         domains_[var].Max() <= 1;
 }
 
 bool PresolveContext::LiteralIsTrue(int lit) const {
@@ -501,6 +541,18 @@ int64_t PresolveContext::FixedValue(const LinearExpressionProto& expr) const {
 
 Domain PresolveContext::DomainSuperSetOf(
     const LinearExpressionProto& expr) const {
+  if (UsesDomainPropagation()) {
+    // A partial sum may be outside Int64 even when the complete expression
+    // has a small value. Relax all terms before the first multiplication.
+    Domain sum = Domain(expr.offset()).RealRelaxation();
+    for (int i = 0; i < expr.vars_size(); ++i) {
+      sum = sum.AdditionWith(DomainOf(expr.vars(i))
+                                 .RealRelaxation()
+                                 .MultiplicationBy(expr.coeffs(i)))
+                .RelaxIfTooComplex();
+    }
+    return sum;
+  }
   Domain result(expr.offset());
   for (int i = 0; i < expr.vars_size(); ++i) {
     result = result
@@ -528,7 +580,7 @@ bool PresolveContext::ExpressionIsALiteral(const LinearExpressionProto& expr,
   if (expr.vars_size() != 1) return false;
   const int ref = expr.vars(0);
   const int var = PositiveRef(ref);
-  if (MinOf(var) < 0 || MaxOf(var) > 1) return false;
+  if (!CanBeUsedAsLiteral(var)) return false;
 
   if (expr.offset() == 0 && expr.coeffs(0) == 1 && RefIsPositive(ref)) {
     if (literal != nullptr) *literal = ref;
@@ -688,6 +740,7 @@ int64_t PresolveContext::DomainSize(int ref) const {
 
 bool PresolveContext::VarCanTakeValue(int var, int64_t value) const {
   DCHECK(RefIsPositive(var));
+  if (UsesDomainPropagation()) return DomainOf(var).Contains(value);
   if (!CanonicalizeEncoding(&var, &value)) return false;
   DCHECK_LT(var, domains_.size());
   return domains_[var].Contains(value);
@@ -696,6 +749,23 @@ bool PresolveContext::VarCanTakeValue(int var, int64_t value) const {
 bool PresolveContext::DomainContains(const LinearExpressionProto& expr,
                                      int64_t value) const {
   CHECK_LE(expr.vars_size(), 1);
+  if (expr.vars_size() == 1 && DomainOf(expr.vars(0)).IsReal()) {
+    const int64_t a = expr.coeffs(0);
+    if (a == 0) return value == expr.offset();
+    auto compare = [&](double x) {
+      if (std::isinf(x)) return ((x > 0) == (a > 0)) ? 1 : -1;
+      TightSum sum;
+      sum.AddProd(a, x);
+      sum.Add(expr.offset());
+      return sum < value ? -1 : static_cast<int>(sum > value);
+    };
+    for (const auto range : DomainOf(expr.vars(0)).RealIntervals()) {
+      const int left = compare(range.start);
+      const int right = compare(range.end);
+      if (left * right <= 0) return true;
+    }
+    return false;
+  }
   if (IsFixed(expr)) {
     return FixedValue(expr) == value;
   }
@@ -714,6 +784,9 @@ FeasibilityStatus PresolveContext::IntersectDomainWith(int ref,
                                                        bool* domain_modified) {
   DCHECK(!DomainIsEmpty(ref));
   const int var = PositiveRef(ref);
+  // A restriction on a real variable is represented in its own universe.
+  // Silently replacing it by an integral domain would change the column type.
+  CHECK(!domains_[var].IsReal() || domain.IsReal());
   const bool was_fixed = domains_[var].IsFixed();
 
   if (RefIsPositive(ref)) {
@@ -742,6 +815,9 @@ FeasibilityStatus PresolveContext::IntersectDomainWith(int ref,
     vars_invalidating_canonicality_.Set(var);
   }
 
+  // Mixed propagation retains original variables and hints. No integer affine
+  // representative or integral hint may stand in for a real value.
+  if (UsesDomainPropagation()) return kOk;
   solution_crush_.SetOrUpdateVarToDomain(var, domains_[var]);
 
   // Propagate the domain of the representative right away.
@@ -767,6 +843,15 @@ FeasibilityStatus PresolveContext::IntersectDomainWith(
           " has empty domain after intersecting with ", domain.ToString()));
     }
   }
+  if (expr.vars_size() == 1 &&
+      (domain.IsReal() || DomainOf(expr.vars(0)).IsReal())) {
+    const Domain offset = Domain(expr.offset()).RealRelaxation().Negation();
+    return IntersectDomainWith(
+        expr.vars(0),
+        domain.RealRelaxation().AdditionWith(offset).InverseMultiplicationBy(
+            expr.coeffs(0)),
+        domain_modified);
+  }
   if (expr.vars().size() == 1) {  // Affine
     return IntersectDomainWith(expr.vars(0),
                                domain.AdditionWith(Domain(-expr.offset()))
@@ -778,16 +863,101 @@ FeasibilityStatus PresolveContext::IntersectDomainWith(
   return kOk;
 }
 
+namespace {
+// Compare a real affine endpoint against a real endpoint or an exact integer
+// lattice point. Avoid rounding either product and never negate INT64_MIN.
+template <typename Number>
+int CompareAffineEndpoints(const LinearExpressionProto& a, double x,
+                           const LinearExpressionProto& b, Number y) {
+  const int64_t ac = a.vars().empty() ? 0 : a.coeffs(0);
+  const int64_t bc = b.vars().empty() ? 0 : b.coeffs(0);
+  const auto infinite_sign = [](int64_t coefficient, auto value) {
+    if (coefficient == 0 || !std::isinf(value)) return 0;
+    return (coefficient > 0) == (value > 0) ? 1 : -1;
+  };
+  const int ai = infinite_sign(ac, x);
+  const int bi = infinite_sign(bc, y);
+  if (ai != 0 || bi != 0) return (ai > bi) - (ai < bi);
+  TightSum difference;
+  difference.Add(a.offset()).AddProd(-1, b.offset());
+  if (ac != 0) difference.AddProd(ac, x);
+  if (bc != 0) difference.AddProd(-1, bc, y);
+  return (difference > 0) - (difference < 0);
+}
+}  // namespace
+
 [[nodiscard]] bool PresolveContext::IntersectionOfAffineExprsIsNotEmpty(
     const LinearExpressionProto& a, const LinearExpressionProto& b) {
-  const Domain a_var_domain =
-      a.vars_size() == 1 ? DomainOf(a.vars(0)) : Domain(0);
-  const Domain b_var_domain =
-      b.vars_size() == 1 ? DomainOf(b.vars(0)) : Domain(0);
+  DCHECK_LE(a.vars_size(), 1);
+  DCHECK_LE(b.vars_size(), 1);
+  const Domain zero(0);
+  const Domain& a_var_domain = a.vars().empty() ? zero : DomainOf(a.vars(0));
+  const Domain& b_var_domain = b.vars().empty() ? zero : DomainOf(b.vars(0));
   const int64_t a_coeff = a.vars_size() == 1 ? a.coeffs(0) : 0;
   const int64_t b_coeff = b.vars_size() == 1 ? b.coeffs(0) : 0;
-  return DiophantineEquationOfSizeTwoHasSolutionInDomain(
-      a_var_domain, a_coeff, b_var_domain, -b_coeff, -a.offset() + b.offset());
+  if (!a_var_domain.IsReal()) {
+    if (b_var_domain.IsReal()) return IntersectionOfAffineExprsIsNotEmpty(b, a);
+    return DiophantineEquationOfSizeTwoHasSolutionInDomain(
+        a_var_domain, a_coeff, b_var_domain, -b_coeff,
+        -a.offset() + b.offset());
+  }
+  if (!b.vars().empty() && a.vars(0) == b.vars(0)) {
+    if (a_coeff == b_coeff) return a.offset() == b.offset();
+    // Both expressions depend on the same x. Their difference is affine and
+    // has a root iff its sign changes over some closed component.
+    const auto sign_at = [&](double x) {
+      if (std::isinf(x)) return (x > 0) == (a_coeff > b_coeff) ? 1 : -1;
+      return CompareAffineEndpoints(a, x, b, x);
+    };
+    for (const auto i : a_var_domain.RealIntervals()) {
+      if (sign_at(i.start) * sign_at(i.end) <= 0) return true;
+    }
+    return false;
+  }
+  // Scan the component images in increasing order, including when either
+  // coefficient is negative. Return endpoints in their native variable type.
+  const auto endpoints = [](const auto& ranges, int count, int64_t coeff,
+                            int i) {
+    const auto r = ranges[coeff < 0 ? count - 1 - i : i];
+    return coeff < 0 ? std::pair(r.end, r.start) : std::pair(r.start, r.end);
+  };
+  const auto a_ranges = a_var_domain.RealIntervals();
+  const int na = a_var_domain.NumIntervals(), nb = b_var_domain.NumIntervals();
+  const auto scan = [&](const auto& b_ranges, const auto& has_point) {
+    int i = 0, j = 0;
+    while (i < na && j < nb) {
+      const auto [xlo, xhi] = endpoints(a_ranges, na, a_coeff, i);
+      const auto [ylo, yhi] = endpoints(b_ranges, nb, b_coeff, j);
+      if (CompareAffineEndpoints(a, xhi, b, ylo) < 0) {
+        ++i;
+      } else if (CompareAffineEndpoints(a, xlo, b, yhi) > 0) {
+        ++j;
+      } else if (has_point(xlo, xhi, ylo, yhi)) {
+        return true;
+      } else {
+        // The real component fits strictly between two lattice points.
+        ++i;
+      }
+    }
+    return false;
+  };
+  if (b_var_domain.IsReal()) {
+    return scan(b_var_domain.RealIntervals(), [](auto...) { return true; });
+  }
+  // The image hulls overlap. Locate the first integer whose affine image
+  // reaches the real lower bound, then test its exact image at the upper bound.
+  return scan(b_var_domain,
+              [&](double xlo, double xhi, int64_t lo, int64_t hi) {
+                while (lo != hi) {
+                  const int64_t mid = std::midpoint(lo, hi);
+                  if (CompareAffineEndpoints(a, xlo, b, mid) > 0) {
+                    lo = mid + (b_coeff < 0 ? -1 : 1);
+                  } else {
+                    hi = mid;
+                  }
+                }
+                return CompareAffineEndpoints(a, xhi, b, lo) >= 0;
+              });
 }
 
 FeasibilityStatus PresolveContext::SetLiteralToFalse(int lit) {
@@ -836,7 +1006,11 @@ void PresolveContext::ModifyConstraint(
   DCHECK_EQ(canonicalization_.active_modified_constraint_index, -1);
 
   canonicalization_.active_modified_constraint_index = c;
-  callback(working_model_->mutable_constraints(c));
+  ConstraintProto* const ct = working_model_->mutable_constraints(c);
+  callback(ct);
+  if (ct->has_linear() && ct->linear().has_real_domain()) {
+    use_domain_propagation_ = true;
+  }
   canonicalization_.active_modified_constraint_index = -1;
 
   MarkConstraintForCanonicalization(c);
@@ -879,6 +1053,7 @@ void PresolveContext::SetLinearDomain(int c, const Domain& domain) {
   DCHECK_EQ(canonicalization_.active_modified_constraint_index, -1);
   DCHECK_EQ(Constraint(c).constraint_case(), ConstraintProto::kLinear);
   DCHECK(!domain.IsEmpty());
+  if (domain.IsReal()) use_domain_propagation_ = true;
   FillDomainInProto(domain, MutableConstraintInternal(c)->mutable_linear());
 }
 
@@ -1618,6 +1793,39 @@ void PresolveContext::ResetAfterCopy() {
   }
 }
 
+FeasibilityStatus PresolveContext::PropagateMixedObjectiveDomain() {
+  const auto& objective = WorkingModel().objective();
+  if (!objective.has_real_domain() && objective.domain().empty()) return kOk;
+  DeterministicTimer<{.scale = 1e-8, .offset = 1e-8}> timer(
+      time_limit_, objective.vars_size());
+  std::vector<int> changed;
+  if (!PropagateObjectiveDomain(objective, domains_, changed)) {
+    return NotifyUnsat("objective activity outside its domain");
+  }
+  if (!changed.empty()) {
+    UpdateRuleStats("mixed: reduced domains from objective");
+    for (const int v : changed) modified_domains_.Set(v);
+  }
+  return kOk;
+}
+
+FeasibilityStatus PresolveContext::PropagateMixedConstraint(int c) {
+  // Charge a visit even for a constant or disabled row. Large individual
+  // propagators may finish the current row before yielding to the time limit.
+  DeterministicTimer<{.scale = 1e-8, .offset = 1e-8}> timer(
+      time_limit_,
+      Constraint(c).has_linear() ? Constraint(c).linear().vars_size() : 1);
+  std::vector<int> changed;
+  if (!PropagateContinuousConstraint(WorkingModel(), c, domains_, changed)) {
+    return NotifyUnsat(absl::StrCat("infeasible mixed constraint #", c));
+  }
+  if (!changed.empty()) {
+    UpdateRuleStats("mixed: reduced variable domains");
+    for (const int v : changed) modified_domains_.Set(v);
+  }
+  return kOk;
+}
+
 // Create the internal structure for any new variables in working_model_.
 FeasibilityStatus PresolveContext::InitializeNewDomains() {
   const int new_size = working_model_->variables().size();
@@ -1637,6 +1845,7 @@ FeasibilityStatus PresolveContext::InitializeNewDomains() {
   for (int i = old_size; i < new_size; ++i) {
     modified_domains_.Set(i);
     domains_[i] = ReadDomainFromProto(working_model_->variables(i));
+    if (domains_[i].IsReal()) use_domain_propagation_ = true;
     if (domains_[i].IsEmpty()) {
       return NotifyUnsat("empty initial variable domain");
     }
@@ -3274,6 +3483,7 @@ ModificationStatus PresolveContext::CanonicalizeLinearConstraint(
   int64_t offset = 0;
   if (is_impossible != nullptr) *is_impossible = false;
   if (is_trivial != nullptr) *is_trivial = false;
+  if (UsesDomainPropagation()) return kUnchanged;
   ModificationStatus status = CanonicalizeLinearExpressionInternal(
       ct->enforcement_literal(), ct->mutable_linear(), &offset, &tmp_terms_,
       this);
@@ -4350,10 +4560,12 @@ PresolveContext::ConstraintCanonicalizer::CanonicalizeReservoir() {
 
 ChangeStatus PresolveContext::CanonicalizeConstraint(ConstraintProto* ct) {
   DCHECK_EQ(canonicalization_.active_modified_constraint_index, -1);
+  if (UsesDomainPropagation()) return kUnchanged;
   return ConstraintCanonicalizer(this, ct).Canonicalize();
 }
 
 ChangeStatus PresolveContext::CanonicalizeConstraint(int c) {
+  if (UsesDomainPropagation()) return kUnchanged;
   DCHECK_EQ(canonicalization_.active_modified_constraint_index, -1);
   DCHECK_GE(c, 0);
   DCHECK_LT(c, NumConstraints());
@@ -4466,6 +4678,7 @@ int64_t PresolveContext::PropagateDirtyStateToConstraints() {
 }
 
 FeasibilityStatus PresolveContext::CanonicalizeConstraintsLazily() {
+  if (UsesDomainPropagation()) return kOk;
   DCHECK_EQ(canonicalization_.active_modified_constraint_index, -1);
   DeterministicTimer<{.scale = 4.1e-08, .offset = 2.5e-08}> timer(time_limit_);
   int64_t work = 0;

@@ -16,6 +16,7 @@ list(FILTER _SRCS EXCLUDE REGEX ".*/.*_benchmark.cc")
 list(FILTER _SRCS EXCLUDE REGEX ".*/.*_test.cc")
 list(FILTER _SRCS EXCLUDE REGEX ".*/.*_fuzz.cc")
 list(REMOVE_ITEM _SRCS
+  ${CMAKE_CURRENT_SOURCE_DIR}/continuous_presolve_main.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/circuit_main.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/lrat_checker_main.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/opb_reader.h
@@ -95,6 +96,14 @@ if(BUILD_CXX_TESTING)
       ${_ARGS}
     )
   endforeach()
+endif()
+
+if(NOT EMSCRIPTEN)
+  ortools_cxx_binary(
+    NAME continuous_presolve
+    SOURCES continuous_presolve_main.cc
+    LINK_LIBRARIES ${PROJECT_NAMESPACE}::ortools
+  )
 endif()
 
 # Sat Runner

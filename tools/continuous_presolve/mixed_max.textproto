@@ -1,0 +1,14 @@
+name: "mixed_max"
+variables { name: "x" real_domain { intervals: [0, 1] } }
+variables { name: "z" domain: [0, 3] }
+variables { name: "peak" real_domain { intervals: [0, 0.25, 0.5, 3] } }
+constraints {
+  linear { vars: [0, 1] coeffs: [1, 1] real_domain { intervals: [2.5, 2.5] } }
+}
+constraints {
+  lin_max {
+    target { vars: 2 coeffs: 1 }
+    exprs { vars: 0 coeffs: 1 }
+    exprs { vars: 1 coeffs: 1 }
+  }
+}

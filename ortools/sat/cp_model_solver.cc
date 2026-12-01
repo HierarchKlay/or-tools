@@ -341,6 +341,17 @@ static_assert(GetIndex<"kCumulative">() ==
 // =============================================================================
 
 std::string CpModelStats(const CpModelProto& model_proto) {
+  if (HasContinuousDomain(model_proto)) {
+    int num_real_vars = 0;
+    for (const auto& var : model_proto.variables()) {
+      if (var.has_real_domain()) ++num_real_vars;
+    }
+    return absl::StrCat("Mixed CP model '", model_proto.name(),
+                        "': ", num_real_vars, " real variables, ",
+                        model_proto.variables_size() - num_real_vars,
+                        " integer variables, ", model_proto.constraints_size(),
+                        " constraints.");
+  }
   // Note that we only store pointer to "constant" string literals. This is
   // slightly faster and takes less space for models with millions of
   // constraints.
@@ -4122,6 +4133,57 @@ CpSolverResponse SolveCpModel(const CpModelProto& model_proto, Model* model) {
     }
   }
 
+  if (HasContinuousDomain(model_proto)) {
+    const auto& params = *model->GetOrCreate<SatParameters>();
+    CpSolverResponse response;
+    std::string error = ValidateParameters(params);
+    if (error.empty()) {
+      if (!params.stop_after_presolve()) {
+        error =
+            "Continuous domains require stop_after_presolve; CP-SAT "
+            "search requires integer variables.";
+      } else {
+        error = ValidateInputCpModel(params, model_proto);
+      }
+    }
+    if (!error.empty()) {
+      response.set_status(CpSolverStatus::MODEL_INVALID);
+      response.set_solution_info(error);
+    } else {
+      model->GetOrCreate<TimeLimit>()->ResetLimitFromParameters(params);
+      CpModelProto working, mapping;
+      std::vector<int> indices;
+      // Copy keeps all original IDs for a mixed model, so tightened_variables
+      // can be returned directly even if limited before the first pass.
+      if (CopyModel(model_proto, /*clear_internal_fields=*/true, &working,
+                    model)
+              .unsat()) {
+        response.set_status(CpSolverStatus::INFEASIBLE);
+      } else {
+        PresolveContext context(model, &working, &mapping);
+        response.set_status(PresolveCpModel(&context, &indices));
+        if (response.status() == CpSolverStatus::UNKNOWN &&
+            params.fill_tightened_domains_in_response()) {
+          // The working copy may omit names. As in integer postsolve, attach
+          // the tightened domains to the caller's original variable records.
+          *response.mutable_tightened_variables() = model_proto.variables();
+          for (int i = 0; i < model_proto.variables_size(); ++i) {
+            FillDomainInProto(context.DomainOf(i),
+                              response.mutable_tightened_variables(i));
+          }
+        }
+      }
+    }
+    if (response.status() == CpSolverStatus::INFEASIBLE) {
+      *response.mutable_sufficient_assumptions_for_infeasibility() =
+          model_proto.assumptions();
+    }
+    response.set_wall_time(model->GetOrCreate<WallTimer>()->Get());
+    response.set_user_time(model->GetOrCreate<UserTimer>()->Get());
+    response.set_deterministic_time(
+        model->GetOrCreate<TimeLimit>()->GetElapsedDeterministicTime());
+    return response;
+  }
   std::string log_string;
   DefaultCpModelSolver solver(model_proto, model, &log_string);
   if (solver.Initialize()) {

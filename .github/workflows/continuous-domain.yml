@@ -1,0 +1,48 @@
+name: Continuous CP domain
+on:
+  workflow_dispatch:
+    inputs:
+      test_scope:
+        description: C++ regression suites
+        type: choice
+        options: [sat, native]
+        default: sat
+  pull_request:
+    paths:
+      - 'ortools/sat/**'
+      - 'ortools/util/**'
+      - 'ortools/java/com/google/ortools/sat/**'
+      - 'ortools/javatests/com/google/ortools/sat/**'
+      - 'tools/continuous_presolve/**'
+      - '.github/workflows/continuous-domain.yml'
+
+permissions:
+  contents: read
+concurrency:
+  group: continuous-domain-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CC: gcc-14
+      CXX: g++-14
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+      - uses: actions/checkout@v4
+        with:
+          ref: b11de38f08fe25dbf7ecbecdaea900872b375e04
+          path: original
+      - name: Set up native build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-14 g++-14 cmake ninja-build ccache
+      - name: Compile and check the reference and candidate
+        env:
+          TEST_SCOPE: ${{ inputs.test_scope || 'sat' }}
+        run: bash candidate/tools/continuous_presolve/check.sh original build-original build-candidate "$TEST_SCOPE"

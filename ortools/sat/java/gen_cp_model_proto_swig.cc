@@ -77,6 +77,7 @@ void ParseAndGenerate() {
               ABSL_DIE_IF_NULL(NoOverlap2DConstraintProto::descriptor()),
               ABSL_DIE_IF_NULL(NoOverlapConstraintProto::descriptor()),
               ABSL_DIE_IF_NULL(PartialVariableAssignment::descriptor()),
+              ABSL_DIE_IF_NULL(RealDomainProto::descriptor()),
               ABSL_DIE_IF_NULL(ReservoirConstraintProto::descriptor()),
               ABSL_DIE_IF_NULL(RoutesConstraintProto::descriptor()),
               ABSL_DIE_IF_NULL(SparsePermutationProto::descriptor()),

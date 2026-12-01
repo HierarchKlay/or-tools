@@ -41,6 +41,8 @@ java_library(
         "MultipleCircuitConstraint.java",
         "NoOverlap2dConstraint.java",
         "NotBoolVar.java",
+        "NumericVariable.java",
+        "RealVar.java",
         "ReservoirConstraint.java",
         "TableConstraint.java",
         "WeightedSumExpression.java",

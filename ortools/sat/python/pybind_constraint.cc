@@ -13,7 +13,9 @@
 
 #include "ortools/sat/python/pybind_constraint.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -180,13 +182,9 @@ class CpBaseModel : public std::enable_shared_from_this<CpBaseModel> {
   }
 
   void AssertVariableIsBoolean(const std::shared_ptr<Literal>& literal) {
-    if (PositiveRef(literal->index()) >= model_proto_->variables_size()) {
-      ThrowError(PyExc_TypeError, absl::StrCat("Invalid boolean literal: ",
-                                               literal->ToString()));
-    }
-    IntegerVariableProto* var =
-        model_proto_->mutable_variables(PositiveRef(literal->index()));
-    if (var->domain_size() != 2 || var->domain(0) < 0 || var->domain(1) > 1) {
+    const auto var = std::dynamic_pointer_cast<IntVar>(
+        literal->index() < 0 ? literal->negated() : literal);
+    if (!var || var->model_proto() != model_proto_ || !var->is_boolean()) {
       ThrowError(PyExc_TypeError, absl::StrCat("Invalid boolean literal: ",
                                                literal->ToString()));
     }
@@ -377,6 +375,88 @@ std::shared_ptr<Constraint> CpBaseModel::AddBoolArgumentConstraintInternal(
 
 std::shared_ptr<Constraint> CpBaseModel::AddBoundedLinearExpressionInternal(
     BoundedLinearExpression* ble) {
+  using Relation = BoundedLinearExpression::Relation;
+  const bool mixed = std::any_of(
+      ble->vars().begin(), ble->vars().end(),
+      [](const auto& var) { return var->proto()->has_real_domain(); });
+  if (mixed || ble->bounds().IsReal() || ble->real_rhs().has_value()) {
+    for (const auto& var : ble->vars()) {
+      if (var->model_proto().get() != model_proto_.get())
+        throw py::value_error("Variable belongs to another model");
+    }
+    if (!ble->ok()) throw py::type_error("Row coefficients must be integers");
+    const Relation op = ble->relation();
+    if (op == Relation::kDomain && !ble->bounds().IsReal()) {
+      throw py::type_error(
+          "Specify a real RHS domain for a mixed linear expression");
+    }
+    LinearExpressionProto lhs;
+    for (const auto& var : ble->vars()) lhs.add_vars(var->index());
+    for (const int64_t c : ble->coeffs()) lhs.add_coeffs(c);
+    lhs.set_offset(ble->offset());
+    if (op == Relation::kLt || op == Relation::kGt || op == Relation::kNe) {
+      LinearExpressionProto rhs;
+      if (ble->real_rhs().has_value()) {
+        const int index = model_proto_->variables_size();
+        const double value = *ble->real_rhs();
+        FillDomainInProto(Domain::FromRealIntervals({{value, value}}),
+                          model_proto_->add_variables());
+        rhs.add_vars(index);
+        rhs.add_coeffs(1);
+      } else {
+        rhs.set_offset(ble->integer_rhs());
+      }
+      if (op != Relation::kNe) {
+        // max(a,b) != b iff a > b. Its defining equality is unconditional:
+        // the returned all_diff carries the caller's enforcement literals.
+        auto* maximum = model_proto_->add_constraints()->mutable_lin_max();
+        *maximum->add_exprs() = lhs;
+        *maximum->add_exprs() = rhs;
+        const int aux = model_proto_->variables_size();
+        FillDomainInProto(Domain::AllReals(), model_proto_->add_variables());
+        maximum->mutable_target()->add_vars(aux);
+        maximum->mutable_target()->add_coeffs(1);
+        if (op == Relation::kLt) rhs = lhs;
+        lhs = maximum->target();
+      }
+      const int index = model_proto_->constraints_size();
+      auto* distinct = model_proto_->add_constraints()->mutable_all_diff();
+      *distinct->add_exprs() = lhs;
+      *distinct->add_exprs() = rhs;
+      return std::make_shared<Constraint>(shared_from_this(), index);
+    }
+    const int index = model_proto_->constraints_size();
+    auto* row = model_proto_->add_constraints()->mutable_linear();
+    *row->mutable_vars() = lhs.vars();
+    *row->mutable_coeffs() = lhs.coeffs();
+    if (lhs.offset() != 0) {
+      row->add_vars(GetOrMakeIndexFromConstant(1));
+      row->add_coeffs(lhs.offset());
+    }
+    if (op == Relation::kDomain) {
+      FillDomainInProto(ble->bounds(), row);
+    } else {
+      double boundary = ble->real_rhs().value_or(0.0);
+      if (!ble->real_rhs().has_value()) {
+        const auto enclosure =
+            ClosedRealInterval::FromInteger(ble->integer_rhs());
+        if (enclosure.start == enclosure.end) {
+          boundary = enclosure.start;
+        } else {
+          // Keep large integers exact, including when their binary64 round-trip
+          // would change the set of solutions.
+          row->add_vars(GetOrMakeIndexFromConstant(-1));
+          row->add_coeffs(ble->integer_rhs());
+        }
+      }
+      const double inf = std::numeric_limits<double>::infinity();
+      row->mutable_real_domain()->add_intervals(op == Relation::kLe ? -inf
+                                                                    : boundary);
+      row->mutable_real_domain()->add_intervals(op == Relation::kGe ? inf
+                                                                    : boundary);
+    }
+    return std::make_shared<Constraint>(shared_from_this(), index);
+  }
   const int ct_index = model_proto_->constraints_size();
   ConstraintProto* ct = model_proto_->add_constraints();
   for (const auto& var : ble->vars()) {
@@ -929,6 +1009,7 @@ void DefinePybindWrapperForConstraints(py::module& m) {
           "only_enforce_if",
           [](std::shared_ptr<Constraint> self,
              const std::shared_ptr<Literal>& literal) {
+            self->model()->AssertVariableIsBoolean(literal);
             self->proto()->add_enforcement_literal(literal->index());
             return self;
           },

@@ -18,7 +18,7 @@ import com.google.ortools.sat.IntegerVariableProto;
 import com.google.ortools.util.Domain;
 
 /** An integer variable. */
-public class IntVar implements LinearArgument {
+public class IntVar implements LinearArgument, NumericVariable {
   IntVar(CpModelProto.Builder builder, Domain domain, String name) {
     this.modelBuilder = builder;
     this.variableIndex = modelBuilder.getVariablesCount();
@@ -33,6 +33,9 @@ public class IntVar implements LinearArgument {
     this.modelBuilder = builder;
     this.variableIndex = index;
     this.varBuilder = modelBuilder.getVariablesBuilder(index);
+    if (varBuilder.hasRealDomain()) {
+      throw new IllegalArgumentException("Expected an integer variable");
+    }
   }
 
   /** Returns the name of the variable given upon creation. */
@@ -43,6 +46,11 @@ public class IntVar implements LinearArgument {
   /** Returns the index of the variable in the underlying CpModelProto. */
   public int getIndex() {
     return variableIndex;
+  }
+
+  @Override
+  public CpModelProto.Builder getModelBuilder() {
+    return modelBuilder;
   }
 
   /** Returns the variable protobuf builder. */

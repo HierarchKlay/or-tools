@@ -21,7 +21,9 @@
 #include <ostream>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/base/attributes.h"
@@ -103,8 +105,42 @@ std::ostream& operator<<(std::ostream& out,
 bool IntervalsAreSortedAndNonAdjacent(
     absl::Span<const ClosedInterval> intervals);
 
+// A closed interval of real numbers with binary64 bounds. Infinite endpoints
+// denote unbounded sides and are never themselves members.
+struct ClosedRealInterval {
+  double start;
+  double end;
+
+  bool IsValid() const;
+
+  // Binary64 enclosures. Infinite endpoints are limits, not possible values.
+  // Call SupportsOutwardRounding() before a group of arithmetic operations.
+  static bool SupportsOutwardRounding();
+  static ClosedRealInterval FromInteger(int64_t value);
+  ClosedRealInterval AdditionWith(ClosedRealInterval other) const;
+  ClosedRealInterval ScaledBy(int64_t coefficient, bool divide) const;
+  ClosedRealInterval ProductWith(ClosedRealInterval other) const;
+  // The denominator must be strictly positive or strictly negative.
+  ClosedRealInterval QuotientBy(ClosedRealInterval denominator) const;
+  bool operator==(const ClosedRealInterval& other) const {
+    return start == other.start && end == other.end;
+  }
+  template <typename H>
+  friend H AbslHashValue(H h, const ClosedRealInterval& interval) {
+    return H::combine(std::move(h), interval.start, interval.end);
+  }
+};
+
 /**
- * We call \e domain any subset of Int64 = [kint64min, kint64max].
+ * A finite union of intervals over Int64 or the real numbers. The default
+ * and all int64 constructors use integer semantics. Real intervals are
+ * selected explicitly via FromRealIntervals() or AllReals(). The integer
+ * accessors and enumerators require an integer domain. Arithmetic with a real
+ * operand encloses its mathematical result with outward binary64 bounds.
+ * Operations with "Superset" in their name can also relax interval
+ * dependencies. For exact set predicates and intersection, mixed kinds are
+ * supported. An exact union requires matching kinds (an arbitrary Int64 set
+ * cannot always be represented by real intervals with binary64 endpoints).
  *
  * This class can be used to represent such set efficiently as a sorted and
  * non-adjacent list of intervals. This is efficient as long as the size of such
@@ -119,23 +155,10 @@ class Domain {
   Domain() {}
 
 #if !defined(SWIG)
-  /// Copy constructor (mandatory as we define the move constructor).
-  Domain(const Domain& other) : intervals_(other.intervals_) {}
-
-  /// Copy operator (mandatory as we define the move operator).
-  Domain& operator=(const Domain& other) {
-    intervals_ = other.intervals_;
-    return *this;
-  }
-
-  /// Move constructor.
-  Domain(Domain&& other) noexcept : intervals_(std::move(other.intervals_)) {}
-
-  /// Move operator.
-  Domain& operator=(Domain&& other) noexcept {
-    intervals_ = std::move(other.intervals_);
-    return *this;
-  }
+  Domain(const Domain&) = default;
+  Domain& operator=(const Domain&) = default;
+  Domain(Domain&&) noexcept = default;
+  Domain& operator=(Domain&&) noexcept = default;
 #endif  // !defined(SWIG)
 
   /// Constructor for the common case of a singleton domain.
@@ -147,10 +170,59 @@ class Domain {
    */
   Domain(int64_t left, int64_t right);
 
+#if !defined(SWIG)
+  // Real domains require an explicit choice of universe. Reject inadvertent
+  // truncation such as Domain(0.5) or Domain(0, 1.5).
+  template <typename T>
+    requires std::is_floating_point_v<T>
+  explicit Domain(T) = delete;
+  template <typename L, typename R>
+    requires(std::is_floating_point_v<L> || std::is_floating_point_v<R>)
+  Domain(L, R) = delete;
+#endif
+
   /**
    * Returns the full domain Int64.
    */
   static Domain AllValues();
+
+  // Creates a real domain from a union of closed intervals, merging overlapping
+  // or touching intervals. Every interval must satisfy IsValid(). Passing an
+  // empty list constructs the empty real domain.
+  static Domain FromRealIntervals(
+      absl::Span<const ClosedRealInterval> intervals);
+  static Domain AllReals();
+
+  bool IsReal() const {
+    return std::holds_alternative<RealIntervalList>(data_);
+  }
+  // Real-only accessors. Min and max require a nonempty domain.
+  absl::Span<const ClosedRealInterval> RealIntervals() const;
+  double RealMin() const;
+  double RealMax() const;
+  // Membership of the exact binary64 value in either universe.
+  bool ContainsReal(double value) const;
+  // For a real domain, endpoints of these queries are binary64. Queries of a
+  // point require a finite point. ClosestRealValue requires a nonempty domain;
+  // an equidistant gap chooses the larger endpoint.
+  double RealFixedValue() const;
+  double ClosestRealValue(double value) const;
+  std::optional<double> RealValueAtOrBefore(double value) const;
+  std::optional<double> RealValueAtOrAfter(double value) const;
+  std::optional<double> UniqueRealValueNotIn(const Domain& other) const;
+
+  // Least enclosing binary64 interval of a nonempty domain. RealRelaxation()
+  // encloses each integer interval separately, preserving representable gaps.
+  // IntegerProjection() returns the exact set of int64 values in the domain.
+  ClosedRealInterval BoundsHull() const;
+  Domain RealRelaxation() const;
+  Domain IntegerProjection() const;
+
+  // Exact complement when representable. A nontrivial closed real domain
+  // needs open endpoints in its complement. This returns nullopt in that case.
+  std::optional<Domain> TryComplement() const;
+  // Explicit closed enclosure of the complement, including boundary points.
+  Domain ClosureOfComplement() const;
 
   /** Returns the domain [int_min, value]. */
   static Domain LowerOrEqual(int64_t value);
@@ -266,9 +338,9 @@ class Domain {
     }
     absl::InlinedVector<ClosedInterval, 1> intervals;
   };
-  DomainIteratorBeginEnd Values() const& { return {this->intervals_}; }
+  DomainIteratorBeginEnd Values() const& { return {IntegerIntervals()}; }
   DomainIteratorBeginEndWithOwnership Values() const&& {
-    return {std::move(this->intervals_)};
+    return {std::move(IntegerIntervals())};
   }
 #endif  // !defined(SWIG)
 
@@ -278,7 +350,8 @@ class Domain {
   bool IsEmpty() const;
 
   /**
-   * Returns the number of elements in the domain. It is capped at kint64max
+   * Returns the cardinality capped at kint64max. A real interval of positive
+   * length has infinite cardinality and therefore returns kint64max.
    */
   int64_t Size() const;
 
@@ -287,23 +360,30 @@ class Domain {
    * Boolean variable.
    */
   bool HasTwoValues() const {
-    if (intervals_.size() == 1) {
-      return intervals_[0].end == intervals_[0].start + 1;
-    } else if (intervals_.size() == 2) {
-      return intervals_[0].end == intervals_[0].start &&
-             intervals_[1].end == intervals_[1].start;
+    if (IsReal()) {
+      const auto pieces = RealIntervals();
+      return pieces.size() == 2 && pieces[0].start == pieces[0].end &&
+             pieces[1].start == pieces[1].end;
+    }
+    const auto& intervals = IntegerIntervals();
+    if (intervals.size() == 1) {
+      return intervals[0].start < intervals[0].end &&
+             intervals[0].end == intervals[0].start + 1;
+    } else if (intervals.size() == 2) {
+      return intervals[0].end == intervals[0].start &&
+             intervals[1].end == intervals[1].start;
     }
     return false;
   }
 
   /**
-   * Returns the min value of the domain.
+   * Returns the min value of an integer domain. See also BoundsHull().
    * The domain must not be empty.
    */
   int64_t Min() const;
 
   /**
-   * Returns the max value of the domain.
+   * Returns the max value of an integer domain. See also BoundsHull().
    * The domain must not be empty.
    */
   int64_t Max() const;
@@ -349,14 +429,24 @@ class Domain {
    * Returns true iff value is in Domain.
    */
   bool Contains(int64_t value) const;
+#if !defined(SWIG)
+  // Prevent an accidental real-to-integer conversion in ordinary C++ calls.
+  template <typename T>
+    requires std::is_floating_point_v<T>
+  bool Contains(T value) const {
+    static_assert(sizeof(T) <= sizeof(double),
+                  "Contains supports binary32 and binary64 point queries");
+    return ContainsReal(value);
+  }
+#endif
 
   /**
-   * Returns the distance from the value to the domain.
+   * Returns the distance from the integer value to an integer domain.
    */
   int64_t Distance(int64_t value) const;
 
   /**
-   * Returns true iff D is included in the given domain.
+   * Returns true iff D is included in the given domain, including mixed kinds.
    */
   bool IsIncludedIn(const Domain& domain) const;
 
@@ -367,7 +457,7 @@ class Domain {
   bool OverlapsWith(const Domain& domain) const;
 
   /**
-   * Returns the set Int64 ∖ D.
+   * Returns the exact complement. Use TryComplement() for general real sets.
    */
   ABSL_MUST_USE_RESULT Domain Complement() const;
 
@@ -380,22 +470,37 @@ class Domain {
   ABSL_MUST_USE_RESULT Domain Negation() const;
 
   /**
-   * Returns the intersection of D and domain.
+   * Returns the exact intersection. Mixed operands produce an integer domain.
    */
   ABSL_MUST_USE_RESULT Domain IntersectionWith(const Domain& domain) const;
 
   /**
-   * Returns the union of D and domain.
+   * Returns the exact union. For mixed operands the result is real, and each
+   * integer outside the real operand needs an exactly representable singleton.
+   * Use TryUnionWith() when representability or its default budget is unknown.
    */
   ABSL_MUST_USE_RESULT Domain UnionWith(const Domain& domain) const;
 
   /**
-   * Returns {x ∈ Int64, ∃ a ∈ D, ∃ b ∈ domain, x = a + b}.
+   * Exact union when at most max_new_intervals uncovered integer singletons
+   * must be added to a real operand and all are exactly representable. Returns
+   * nullopt otherwise. Same-kind operands need no enumeration or budget.
+   * For a real superset use a.RealRelaxation().UnionWith(b.RealRelaxation()).
+   */
+  std::optional<Domain> TryUnionWith(
+      const Domain& domain,
+      int max_new_intervals = kDomainComplexityLimit) const;
+
+  /**
+   * Returns the Minkowski sum. Integer-only results are clipped to Int64.
+   * With a real operand, returns a closed real outer enclosure (integer
+   * intervals in a mixed sum are relaxed before addition).
    */
   ABSL_MUST_USE_RESULT Domain AdditionWith(const Domain& domain) const;
 
   /**
-   * Returns {x ∈ Int64, ∃ e ∈ D, x = e * coeff}.
+   * Returns the product by an integer. Real results use outward bounds.
+   * When exact is provided, true certifies the represented set is exact.
    *
    * Note that because the resulting domain will only contains multiple of
    * coeff, the size of intervals.size() can become really large. If it is
@@ -443,7 +548,7 @@ class Domain {
   ContinuousMultiplicationBy(const Domain& domain) const;
 
   /**
-   * Returns {x ∈ Int64, ∃ e ∈ D, x = e / coeff}.
+   * Integer domains use truncating division, real domains use real division.
    *
    * For instance Domain(1, 7).DivisionBy(2) == Domain(0, 3).
    */
@@ -525,17 +630,15 @@ class Domain {
    */
   bool operator<(const Domain& other) const;
 
-  bool operator==(const Domain& other) const {
-    return intervals_ == other.intervals_;
-  }
-
-  bool operator!=(const Domain& other) const {
-    return intervals_ != other.intervals_;
-  }
+  bool operator==(const Domain& other) const { return data_ == other.data_; }
+  bool operator!=(const Domain& other) const { return !(*this == other); }
 
   template <typename H>
   friend H AbslHashValue(H h, const Domain& domain) {
-    return H::combine(std::move(h), domain.intervals_);
+    if (domain.IsReal()) {
+      return H::combine(std::move(h), true, domain.RealIntervals());
+    }
+    return H::combine(std::move(h), domain.IntegerIntervals());
   }
 
   /**
@@ -543,15 +646,17 @@ class Domain {
    * non-adjacent intervals. Note that we don't expose size() which might be
    * confused with the number of values in the domain.
    */
-  int NumIntervals() const { return intervals_.size(); }
-  ClosedInterval front() const { return intervals_.front(); }
-  ClosedInterval back() const { return intervals_.back(); }
-  ClosedInterval operator[](int i) const { return intervals_[i]; }
+  int NumIntervals() const {
+    return IsReal() ? RealIntervals().size() : IntegerIntervals().size();
+  }
+  ClosedInterval front() const { return IntegerIntervals().front(); }
+  ClosedInterval back() const { return IntegerIntervals().back(); }
+  ClosedInterval operator[](int i) const { return IntegerIntervals()[i]; }
   absl::InlinedVector<ClosedInterval, 1>::const_iterator begin() const {
-    return intervals_.begin();
+    return IntegerIntervals().begin();
   }
   absl::InlinedVector<ClosedInterval, 1>::const_iterator end() const {
-    return intervals_.end();
+    return IntegerIntervals().end();
   }
 
  private:
@@ -562,12 +667,22 @@ class Domain {
   // become too large.
   static constexpr int kDomainComplexityLimit = 100;
 
-  // Invariant: will always satisfy IntervalsAreSortedAndNonAdjacent().
-  //
-  // Note that we use InlinedVector for the common case of single internal
-  // interval. This provide a good performance boost when working with a
-  // std::vector<Domain>.
-  absl::InlinedVector<ClosedInterval, 1> intervals_;
+  // Store only the active interval representation. A single interval of either
+  // kind stays inline, including in a vector of variable domains.
+  using IntegerIntervalList = absl::InlinedVector<ClosedInterval, 1>;
+  using RealIntervalList = absl::InlinedVector<ClosedRealInterval, 1>;
+  std::variant<IntegerIntervalList, RealIntervalList> data_;
+
+  const IntegerIntervalList& IntegerIntervals() const {
+    auto* intervals = std::get_if<IntegerIntervalList>(&data_);
+    CHECK(intervals != nullptr) << "This operation requires an integer domain";
+    return *intervals;
+  }
+  IntegerIntervalList& IntegerIntervals() {
+    auto* intervals = std::get_if<IntegerIntervalList>(&data_);
+    CHECK(intervals != nullptr) << "This operation requires an integer domain";
+    return *intervals;
+  }
 };
 
 std::ostream& operator<<(std::ostream& out, const Domain& domain);

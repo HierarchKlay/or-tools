@@ -13,6 +13,8 @@
 
 #include "ortools/sat/python/pybind_linearexpr.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -368,6 +370,68 @@ std::shared_ptr<LinearExpr> WeightedSumArguments(py::sequence expressions,
   }
 }
 
+std::shared_ptr<BoundedLinearExpression> RealComparisonAtIntegerLimit(
+    const std::shared_ptr<LinearExpr>& lhs, int64_t rhs,
+    BoundedLinearExpression::Relation relation) {
+  // Integer comparison operators reserve INT_MIN/MAX as unbounded endpoints.
+  // The real presolve path can keep an exact int64 constant as a term.
+  auto result = std::make_shared<BoundedLinearExpression>(lhs, Domain(0));
+  if (!result->ok() || std::none_of(result->vars().begin(),
+                                    result->vars().end(), [](const auto& var) {
+                                      return var->proto()->has_real_domain();
+                                    })) {
+    return nullptr;
+  }
+  result->SetRelation(relation, rhs);
+  return result;
+}
+
+auto RealComparison(BoundedLinearExpression::Relation relation) {
+  return [relation](std::shared_ptr<LinearExpr> lhs, double rhs) {
+    if (!std::isfinite(rhs))
+      throw py::value_error("Comparison constant must be finite");
+    auto result = std::make_shared<BoundedLinearExpression>(lhs, Domain(0));
+    if (!result->ok() ||
+        !std::any_of(
+            result->vars().begin(), result->vars().end(),
+            [](const auto& var) { return var->proto()->has_real_domain(); })) {
+      throw py::type_error(
+          "A floating comparison requires a real variable and integer "
+          "coefficients");
+    }
+    result->SetRealRelation(relation, rhs);
+    return result;
+  };
+}
+
+// Integer comparisons have a closed integer domain. For real comparisons,
+// only return bounds when the same set can be expressed by closed binary64
+// intervals.
+Domain ComparisonBounds(const BoundedLinearExpression& expression) {
+  using Relation = BoundedLinearExpression::Relation;
+  const auto op = expression.relation();
+  if (op == Relation::kDomain ||
+      (!expression.real_rhs().has_value() &&
+       std::none_of(
+           expression.vars().begin(), expression.vars().end(),
+           [](const auto& v) { return v->proto()->has_real_domain(); }))) {
+    return expression.bounds();
+  }
+  if (op == Relation::kLt || op == Relation::kGt || op == Relation::kNe) {
+    throw py::value_error("This real comparison has open endpoints");
+  }
+  const auto integer =
+      ClosedRealInterval::FromInteger(expression.integer_rhs());
+  if (!expression.real_rhs().has_value() && integer.start != integer.end) {
+    throw py::value_error(
+        "Comparison boundary is not exactly representable as binary64");
+  }
+  const double value = expression.real_rhs().value_or(integer.start);
+  const double inf = std::numeric_limits<double>::infinity();
+  return Domain::FromRealIntervals({{op == Relation::kLe ? -inf : value,
+                                     op == Relation::kGe ? inf : value}});
+}
+
 // Checks that the result is not null and throws an error if it is.
 std::shared_ptr<BoundedLinearExpression> CheckBoundedLinearExpression(
     std::shared_ptr<BoundedLinearExpression> result,
@@ -543,6 +607,9 @@ void DefinePybindWrapperForLinearExpr(py::module& m) {
           "__eq__",
           [](std::shared_ptr<LinearExpr> lhs, int64_t rhs) {
             if (rhs == kint64max || rhs == kint64min) {
+              if (auto mixed = RealComparisonAtIntegerLimit(
+                      lhs, rhs, BoundedLinearExpression::Relation::kEq))
+                return mixed;
               ThrowError(PyExc_ValueError,
                          "== INT_MIN or INT_MAX is not supported");
             }
@@ -573,6 +640,9 @@ void DefinePybindWrapperForLinearExpr(py::module& m) {
           "__le__",
           [](std::shared_ptr<LinearExpr> lhs, int64_t rhs) {
             if (rhs == kint64min) {
+              if (auto mixed = RealComparisonAtIntegerLimit(
+                      lhs, rhs, BoundedLinearExpression::Relation::kLe))
+                return mixed;
               ThrowError(PyExc_ArithmeticError, "<= INT_MIN is not supported");
             }
             return CheckBoundedLinearExpression(lhs->LeCst(rhs), lhs);
@@ -589,6 +659,9 @@ void DefinePybindWrapperForLinearExpr(py::module& m) {
           "__lt__",
           [](std::shared_ptr<LinearExpr> lhs, int64_t rhs) {
             if (rhs == kint64min) {
+              if (auto mixed = RealComparisonAtIntegerLimit(
+                      lhs, rhs, BoundedLinearExpression::Relation::kLt))
+                return mixed;
               ThrowError(PyExc_ArithmeticError, "< INT_MIN is not supported");
             }
             return CheckBoundedLinearExpression(lhs->LtCst(rhs), lhs);
@@ -605,6 +678,9 @@ void DefinePybindWrapperForLinearExpr(py::module& m) {
           "__ge__",
           [](std::shared_ptr<LinearExpr> lhs, int64_t rhs) {
             if (rhs == kint64max) {
+              if (auto mixed = RealComparisonAtIntegerLimit(
+                      lhs, rhs, BoundedLinearExpression::Relation::kGe))
+                return mixed;
               ThrowError(PyExc_ArithmeticError, ">= INT_MAX is not supported");
             }
             return CheckBoundedLinearExpression(lhs->GeCst(rhs), lhs);
@@ -621,11 +697,26 @@ void DefinePybindWrapperForLinearExpr(py::module& m) {
           "__gt__",
           [](std::shared_ptr<LinearExpr> lhs, int64_t rhs) {
             if (rhs == kint64max) {
+              if (auto mixed = RealComparisonAtIntegerLimit(
+                      lhs, rhs, BoundedLinearExpression::Relation::kGt))
+                return mixed;
               ThrowError(PyExc_ArithmeticError, "> INT_MAX is not supported");
             }
             return CheckBoundedLinearExpression(lhs->GtCst(rhs), lhs);
           },
           DOC(operations_research, sat, python, LinearExpr, GtCst))
+      .def("__eq__", RealComparison(BoundedLinearExpression::Relation::kEq),
+           py::arg("rhs").noconvert())
+      .def("__ne__", RealComparison(BoundedLinearExpression::Relation::kNe),
+           py::arg("rhs").noconvert())
+      .def("__le__", RealComparison(BoundedLinearExpression::Relation::kLe),
+           py::arg("rhs").noconvert())
+      .def("__ge__", RealComparison(BoundedLinearExpression::Relation::kGe),
+           py::arg("rhs").noconvert())
+      .def("__lt__", RealComparison(BoundedLinearExpression::Relation::kLt),
+           py::arg("rhs").noconvert())
+      .def("__gt__", RealComparison(BoundedLinearExpression::Relation::kGt),
+           py::arg("rhs").noconvert())
       // Disable other operators as they are not supported.
       .def("__div__",
            [](std::shared_ptr<LinearExpr> /*self*/, py::handle /*other*/) {
@@ -1012,7 +1103,7 @@ void DefinePybindWrapperForLinearExpr(py::module& m) {
       .def(py::init<const std::shared_ptr<LinearExpr>, Domain>())
       .def(py::init<const std::shared_ptr<LinearExpr>,
                     const std::shared_ptr<LinearExpr>, Domain>())
-      .def_property_readonly("bounds", &BoundedLinearExpression::bounds)
+      .def_property_readonly("bounds", &ComparisonBounds)
       .def_property_readonly("vars", &BoundedLinearExpression::vars)
       .def_property_readonly("coeffs", &BoundedLinearExpression::coeffs)
       .def_property_readonly("offset", &BoundedLinearExpression::offset)

@@ -158,6 +158,38 @@ namespace Google.OrTools.Tests {
 
     // CpModelProto
     [Fact]
+    public void MixedDomainsAndExactOffset() {
+      var m = new CpModel();
+      var x = m.NewRealVarFromIntervals(new double[] { 0, 0.75, 1.5, 2 }, "x");
+      var z = m.NewIntVar(0, 1, "z");
+      const long wide = (1L << 53) + 1;
+      var row = m.AddRealLinearConstraintInDomain(new INumericVariable[] { x, z },
+                                                  new long[] { 1, wide }, -wide, 0.125, 1.25);
+      Assert.Equal(wide, row.Proto.Linear.Coeffs[1]);
+      Assert.Equal(-wide, row.Proto.Linear.Coeffs[2]);
+      Assert.Equal(0.125, row.Proto.Linear.RealDomain.Intervals[0]);
+      Assert.Empty(row.Proto.Linear.Domain);
+      Assert.Throws<ArgumentException>(() => new IntVar(m.Model, x.Index));
+      var other = new CpModel();
+      Assert.Throws<ArgumentException>(() => other.AddRealLinearConstraint(
+                                           new INumericVariable[] { x }, new long[] { 1 }, 0, 1));
+    }
+
+    [Fact]
+    public void RealPresolveResponse() {
+      var m = new CpModel();
+      var x = m.NewRealVar(0, 1, "fraction");
+      m.AddRealLinearConstraint(new INumericVariable[] { x }, new long[] { 2 }, 1, 1);
+      Assert.Empty(m.Validate());
+      using var solver = new CpSolver();
+      solver.StringParameters = "stop_after_presolve:true fill_tightened_domains_in_response:true";
+      Assert.Equal(CpSolverStatus.Unknown, solver.Solve(m));
+      var domain = solver.Response!.TightenedVariables[x.Index].RealDomain;
+      Assert.Equal(0.5, domain.Intervals[0]);
+      Assert.Equal(0.5, domain.Intervals[1]);
+    }
+
+    [Fact]
     public void SimpleLinearModelProto() {
       CpModelProto model = new CpModelProto();
       model.Variables.Add(NewIntegerVariable(-10, 10));

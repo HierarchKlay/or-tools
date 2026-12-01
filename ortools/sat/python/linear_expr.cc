@@ -13,6 +13,7 @@
 
 #include "ortools/sat/python/linear_expr.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -676,68 +677,92 @@ std::shared_ptr<LinearExpr> IntAffine::Neg() {
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::Eq(
     std::shared_ptr<LinearExpr> rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(), rhs,
-                                                   Domain(0));
+  auto result = std::make_shared<BoundedLinearExpression>(shared_from_this(),
+                                                          rhs, Domain(0));
+  result->SetRelation(BoundedLinearExpression::Relation::kEq, 0);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::EqCst(int64_t rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(),
-                                                   Domain(rhs));
+  auto result = std::make_shared<BoundedLinearExpression>(shared_from_this(),
+                                                          Domain(rhs));
+  result->SetRelation(BoundedLinearExpression::Relation::kEq, rhs);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::Ne(
     std::shared_ptr<LinearExpr> rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(), rhs,
-                                                   Domain(0).Complement());
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), rhs, Domain(0).Complement());
+  result->SetRelation(BoundedLinearExpression::Relation::kNe, 0);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::NeCst(int64_t rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(),
-                                                   Domain(rhs).Complement());
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), Domain(rhs).Complement());
+  result->SetRelation(BoundedLinearExpression::Relation::kNe, rhs);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::Le(
     std::shared_ptr<LinearExpr> rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(), rhs,
-                                                   Domain(kint64min, 0));
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), rhs, Domain(kint64min, 0));
+  result->SetRelation(BoundedLinearExpression::Relation::kLe, 0);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::LeCst(int64_t rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(),
-                                                   Domain(kint64min, rhs));
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), Domain(kint64min, rhs));
+  result->SetRelation(BoundedLinearExpression::Relation::kLe, rhs);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::Lt(
     std::shared_ptr<LinearExpr> rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(), rhs,
-                                                   Domain(kint64min, -1));
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), rhs, Domain(kint64min, -1));
+  result->SetRelation(BoundedLinearExpression::Relation::kLt, 0);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::LtCst(int64_t rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(),
-                                                   Domain(kint64min, rhs - 1));
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), Domain(kint64min, rhs - 1));
+  result->SetRelation(BoundedLinearExpression::Relation::kLt, rhs);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::Ge(
     std::shared_ptr<LinearExpr> rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(), rhs,
-                                                   Domain(0, kint64max));
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), rhs, Domain(0, kint64max));
+  result->SetRelation(BoundedLinearExpression::Relation::kGe, 0);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::GeCst(int64_t rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(),
-                                                   Domain(rhs, kint64max));
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), Domain(rhs, kint64max));
+  result->SetRelation(BoundedLinearExpression::Relation::kGe, rhs);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::Gt(
     std::shared_ptr<LinearExpr> rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(), rhs,
-                                                   Domain(1, kint64max));
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), rhs, Domain(1, kint64max));
+  result->SetRelation(BoundedLinearExpression::Relation::kGt, 0);
+  return result;
 }
 
 std::shared_ptr<BoundedLinearExpression> LinearExpr::GtCst(int64_t rhs) {
-  return std::make_shared<BoundedLinearExpression>(shared_from_this(),
-                                                   Domain(rhs + 1, kint64max));
+  auto result = std::make_shared<BoundedLinearExpression>(
+      shared_from_this(), Domain(rhs + 1, kint64max));
+  result->SetRelation(BoundedLinearExpression::Relation::kGt, rhs);
+  return result;
 }
 
 void IntExprVisitor::AddToProcess(std::shared_ptr<LinearExpr> expr,
@@ -841,13 +866,17 @@ IntegerVariableProto* IntVar::proto() const {
 bool IntVar::is_boolean() const {
   IntegerVariableProto* var_proto = proto();
   if (var_proto == nullptr) return false;
-  return var_proto->domain_size() == 2 && var_proto->domain(0) >= 0 &&
-         var_proto->domain(1) <= 1;
+  return !var_proto->has_real_domain() && var_proto->domain_size() == 2 &&
+         var_proto->domain(0) >= 0 && var_proto->domain(1) <= 1;
 }
 
 bool IntVar::is_fixed() const {
   IntegerVariableProto* var_proto = proto();
   if (var_proto == nullptr) return false;
+  if (var_proto->has_real_domain()) {
+    const auto& bounds = var_proto->real_domain().intervals();
+    return bounds.size() == 2 && bounds[0] == bounds[1];
+  }
   return var_proto->domain_size() == 2 &&
          var_proto->domain(0) == var_proto->domain(1);
 }
@@ -858,6 +887,8 @@ std::shared_ptr<Literal> IntVar::negated() const {
 
 namespace {
 std::string VarDomainToString(IntegerVariableProto* var_proto) {
+  if (var_proto->has_real_domain())
+    return ReadDomainFromProto(*var_proto).ToString();
   std::string domain_str;
   for (int i = 0; i < var_proto->domain_size(); i += 2) {
     const int64_t lb = var_proto->domain(i);
@@ -878,8 +909,10 @@ std::string IntVar::ToString() const {
   std::string var_name = name();
   IntegerVariableProto* var_proto = proto();
   if (var_name.empty()) {
-    if (is_fixed() && var_proto != nullptr && var_proto->domain_size() >= 2) {
-      return absl::StrCat(var_proto->domain(0));
+    if (is_fixed()) {
+      return var_proto->has_real_domain()
+                 ? absl::StrCat(var_proto->real_domain().intervals(0))
+                 : absl::StrCat(var_proto->domain(0));
     } else if (is_boolean()) {
       return absl::StrCat("b", index_);
     } else {
@@ -1012,6 +1045,38 @@ std::string BoundedLinearExpression::ToString() const {
     }
     absl::StrAppend(&s, ")");
   }
+  if (relation_ != Relation::kDomain &&
+      (real_rhs_.has_value() ||
+       std::any_of(vars_.begin(), vars_.end(), [](const auto& var) {
+         return var->proto()->has_real_domain();
+       }))) {
+    const char* op = "";
+    switch (relation_) {
+      case Relation::kEq:
+        op = " == ";
+        break;
+      case Relation::kNe:
+        op = " != ";
+        break;
+      case Relation::kLt:
+        op = " < ";
+        break;
+      case Relation::kLe:
+        op = " <= ";
+        break;
+      case Relation::kGt:
+        op = " > ";
+        break;
+      case Relation::kGe:
+        op = " >= ";
+        break;
+      case Relation::kDomain:
+        break;
+    }
+    return real_rhs_.has_value() ? absl::StrCat(s, op, *real_rhs_)
+                                 : absl::StrCat(s, op, integer_rhs_);
+  }
+  if (bounds_.IsReal()) return absl::StrCat(s, " in ", bounds_.ToString());
   if (bounds_.IsFixed()) {
     absl::StrAppend(&s, " == ", bounds_.Min());
   } else if (bounds_.NumIntervals() == 1) {
@@ -1047,7 +1112,7 @@ std::string BoundedLinearExpression::DebugString() const {
 }
 
 bool BoundedLinearExpression::CastToBool(bool* result) const {
-  if (!ok_) return false;
+  if (!ok_ || bounds_.IsReal() || real_rhs_.has_value()) return false;
   const bool is_zero = bounds_.IsFixed() && bounds_.FixedValue() == 0;
   const Domain complement = bounds_.Complement();
   const bool is_all_but_zero =

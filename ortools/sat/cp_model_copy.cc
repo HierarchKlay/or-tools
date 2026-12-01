@@ -71,6 +71,8 @@ FeasibilityStatus ModelCopyHelper::InitializeDomains(
     DeterministicTimer<{.scale = 9.4e-09, .offset = 7.6e-07}> timer(
         time_limit_, domains.size());
     for (int var = 0; var < domains.size(); ++var) {
+      CHECK(!domains[var].IsReal())
+          << "Use CopyModel or CopyModelAdvanced for mixed domains";
       if (domains[var].IsEmpty()) return kUnsat;
       if (domains[var].IsFixed()) {
         input_variable_is_fixed_[var] = true;
@@ -1017,6 +1019,8 @@ void ModelCopy::CopyLinearExpression(
 
 FeasibilityStatus ModelCopy::CopyLinear(const ConstraintProto& ct,
                                         bool canonicalize) {
+  CHECK(!ct.linear().has_real_domain())
+      << "Use CopyModel for a real linear RHS";
   int64_t offset = FillNonFixedTermsAndReturnOffset(ct.linear());
   if (canonicalize) {
     // TODO(user): In practice we always do because this is either user-given
@@ -1778,6 +1782,8 @@ FeasibilityStatus ModelCopy::CopyAndMapCumulative(const ConstraintProto& ct) {
 
 FeasibilityStatus ModelCopy::CopyObjective(const CpObjectiveProto& objective,
                                            const bool clear_internal_fields) {
+  CHECK(!objective.has_real_domain())
+      << "Use mixed model copy for real domains.";
   int64_t offset = FillNonFixedTermsAndReturnOffset(objective);
   CanonicalizeLinearExpression(/*enforcement_literals=*/nullptr,
                                non_fixed_terms_, offset);
@@ -2096,9 +2102,115 @@ int ModelCopy::GetTrueMappedLiteral() {
   return *true_mapped_literal_;
 }
 
+namespace {
+
+// Mixed first-copy and submodel copying preserve variable IDs, typed hints,
+// objectives, and the original constraint bodies. The integer copier's
+// constant folding, affine substitutions and SolutionCrush use int64 values.
+CopyStatus CopyMixedModel(const CpModelProto& input, bool clear_internal_fields,
+                          absl::Span<const Domain> domains,
+                          const std::function<bool(int)>& active_constraints,
+                          std::vector<int>* interval_mapping,
+                          CpModelProto* output, Model* model) {
+  const bool advanced = interval_mapping != nullptr;
+  TimeLimit* time_limit = model->GetOrCreate<TimeLimit>();
+  if (advanced) {
+    interval_mapping->clear();
+    if (time_limit->LimitReached()) {
+      output->Clear();
+      return kCopyTimeLimitReached;
+    }
+    CHECK_EQ(domains.size(), input.variables_size());
+  }
+  const bool ignore_names = model->GetOrCreate<SatParameters>()->ignore_names();
+  CpModelProto result(input);
+  bool changed_submodel = false;
+  // The first copy keeps names or drops them under the same parameter as the
+  // integer import. The model name is retained in either case.
+  for (int v = 0; v < result.variables_size(); ++v) {
+    auto* var = result.mutable_variables(v);
+    if (ignore_names) var->clear_name();
+    if (!advanced) continue;
+    const Domain original = ReadDomainFromProto(*var);
+    const Domain& requested = domains[v];
+    CHECK(requested.IsEmpty() || original.IsReal() == requested.IsReal())
+        << "A copy may narrow a domain but cannot change its type";
+    const Domain narrowed =
+        requested.IsEmpty() ? requested : original.IntersectionWith(requested);
+    if (narrowed.IsEmpty()) {
+      output->Clear();
+      output->add_constraints()->mutable_bool_or();
+      return kUnsat;
+    }
+    if (narrowed != original) {
+      FillDomainInProto(narrowed, var);
+      changed_submodel = true;
+    }
+  }
+  std::vector<int> mapping;
+  if (advanced) mapping.assign(input.constraints_size(), -1);
+  // Stable compaction lets consumers refer to intervals on either side.
+  int size = 0;
+  auto* constraints = result.mutable_constraints();
+  for (int c = 0; c < input.constraints_size(); ++c) {
+    if (advanced && (c % 1024 == 0) && time_limit->LimitReached()) {
+      output->Clear();
+      return kCopyTimeLimitReached;
+    }
+    if (active_constraints && !active_constraints(c)) continue;
+    if (advanced && input.constraints(c).has_interval()) mapping[c] = size;
+    if (c != size) constraints->SwapElements(c, size);
+    if (ignore_names) constraints->Mutable(size)->clear_name();
+    ++size;
+  }
+  if (size < constraints->size()) {
+    changed_submodel = true;
+    constraints->DeleteSubrange(size, constraints->size() - size);
+    // Filtering keeps the paired demand (cumulative) or the paired x/y
+    // intervals (2-D no-overlap) together, including for forward references.
+    for (auto& ct : *constraints) {
+      ApplyToAllIntervalIndices(
+          [&](int* index) { *index = mapping.at(*index); }, &ct,
+          /*filter=*/true);
+    }
+  }
+  if (clear_internal_fields || changed_submodel) result.clear_symmetry();
+  if (clear_internal_fields) {
+    if (result.has_objective()) {
+      auto* obj = result.mutable_objective();
+      obj->clear_integer_before_offset();
+      obj->clear_integer_after_offset();
+      obj->clear_integer_scaling_factor();
+    }
+    if (result.has_floating_point_objective()) {
+      auto* obj = result.mutable_floating_point_objective();
+      obj->clear_domain_mins();
+      obj->clear_domain_maxs();
+    }
+  }
+  // Charge scanning and copying even in the identity case.
+  time_limit->AdvanceDeterministicTime(6.0e-8 * input.variables_size() +
+                                       2.2e-7 * input.constraints_size());
+  if (advanced && time_limit->LimitReached()) {
+    output->Clear();
+    return kCopyTimeLimitReached;
+  }
+  if (advanced) *interval_mapping = std::move(mapping);
+  output->Swap(&result);
+  return kOk;
+}
+}  // namespace
+
 FeasibilityStatus CopyModel(const CpModelProto& in_proto,
                             const bool clear_internal_fields,
                             CpModelProto* out_proto, Model* model) {
+  if (HasContinuousDomain(in_proto)) {
+    const CopyStatus status =
+        CopyMixedModel(in_proto, clear_internal_fields, {}, nullptr, nullptr,
+                       out_proto, model);
+    DCHECK(!status.time_limit_reached());
+    return status.unsat() ? FeasibilityStatus(kUnsat) : kOk;
+  }
   out_proto->Clear();
   ModelCopy copier(out_proto, model);
   if (copier.ImportVariables(in_proto).unsat()) return kUnsat;
@@ -2126,6 +2238,12 @@ CopyStatus CopyModelAdvanced(const CpModelProto& in_proto,
                              const std::function<bool(int)>& active_constraints,
                              std::vector<int>* interval_mapping,
                              CpModelProto* out_proto, Model* model) {
+  if (HasContinuousDomain(in_proto)) {
+    CHECK(interval_mapping != nullptr);
+    return CopyMixedModel(in_proto, clear_internal_fields, domains,
+                          active_constraints, interval_mapping, out_proto,
+                          model);
+  }
   out_proto->Clear();
   CHECK_EQ(domains.size(), in_proto.variables_size());
 

@@ -571,6 +571,27 @@ namespace Google.OrTools.Sat {
     private List<Term> terms_;
   }
 
+  /// <summary>A model variable usable in a linear row with a real right-hand side.</summary>
+  public interface INumericVariable {
+    int Index { get; }
+    IntegerVariableProto Proto { get; }
+  }
+
+  /// <summary>A continuous variable with closed real bounds.</summary>
+  public sealed class RealVar : INumericVariable {
+    internal RealVar(CpModelProto model, int index) {
+      Index = index;
+      Proto = model.Variables[index];
+      if (Proto.RealDomain == null) {
+        throw new ArgumentException("Expected a real variable", nameof(index));
+      }
+    }
+
+    public int Index { get; }
+    public IntegerVariableProto Proto { get; }
+    public string Name() => Proto.Name;
+  }
+
   /**
    * <summary>
    * Holds a integer variable with a discrete domain.
@@ -579,7 +600,7 @@ namespace Google.OrTools.Sat {
    * This class must be constructed from the CpModel class.
    * </remarks>
    */
-  public class IntVar : LinearExpr {
+  public class IntVar : LinearExpr, INumericVariable {
     public IntVar(CpModelProto model, Domain domain, string name) {
       index_ = model.Variables.Count;
       var_ = new IntegerVariableProto();
@@ -601,6 +622,9 @@ namespace Google.OrTools.Sat {
     public IntVar(CpModelProto model, int index) {
       index_ = index;
       var_ = model.Variables[index];
+      if (var_.RealDomain != null) {
+        throw new ArgumentException("Expected an integer variable", nameof(index));
+      }
     }
 
     /** Returns the index of the variable in the underlying CpModelProto. */

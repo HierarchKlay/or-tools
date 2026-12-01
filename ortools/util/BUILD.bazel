@@ -131,6 +131,7 @@ or_cc_library(
     srcs = ["sorted_interval_list.cc"],
     hdrs = ["sorted_interval_list.h"],
     deps = [
+        ":full_precision_inequalities",
         ":saturated_arithmetic",
         "//ortools/base:types",
         "@abseil-cpp//absl/base:core_headers",

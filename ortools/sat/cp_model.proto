@@ -25,7 +25,16 @@ option java_multiple_files = true;
 option java_outer_classname = "CpModelProtobuf";
 // clang-format on
 
-// An integer variable.
+// A finite union of closed intervals of real numbers. Consecutive binary64
+// bounds encode [lo_0, hi_0], [lo_1, hi_1], ... with lo_i <= hi_i and
+// hi_i < lo_{i+1}. A lower bound of -inf or an upper bound of +inf denotes an
+// unbounded side. NaN and infinite singleton intervals are invalid. Every real
+// number between the bounds belongs to the interval.
+message RealDomainProto {
+  repeated double intervals = 1;
+}
+
+// A variable, integer by default.
 //
 // It will be referred to by an int32 corresponding to its index in a
 // CpModelProto variables field.
@@ -66,6 +75,11 @@ message IntegerVariableProto {
   // you cannot just have "unbounded" variable like [0, kint64max] and should
   // try to specify tighter domains.
   repeated int64 domain = 2;
+
+  // Experimental continuous-presolve input. When present this nonempty real
+  // domain replaces domain, which must be empty. Even a real variable with
+  // domain [0,1] cannot be used as a Boolean literal.
+  RealDomainProto real_domain = 3;
 }
 
 // Argument of the constraints of the form OP(literals).
@@ -102,6 +116,12 @@ message LinearConstraintProto {
   repeated int32 vars = 1;
   repeated int64 coeffs = 2;  // Same size as vars.
   repeated int64 domain = 3;
+
+  // Experimental continuous-presolve input. Required when any variable in
+  // this row is real. The activity must belong to this real interval union,
+  // and the legacy integer domain must be empty. An empty real union denotes
+  // an always-false row when its enforcement literals hold.
+  RealDomainProto real_domain = 4;
 }
 
 // The constraint linear_target = exprs[linear_index].
@@ -115,13 +135,9 @@ message ElementConstraintProto {
   repeated LinearExpressionProto exprs = 6;
 }
 
-// This is not really a constraint. It is there so it can be referred by other
-// constraints using this "interval" concept.
-//
-// IMPORTANT: For now, this constraint does not enforce any relations on the
-// components, and it is up to the client to add in the model:
-// - enforcement => start + size == end.
-// - enforcement => size >= 0  // Only needed if size is not already >= 0.
+// A performed interval satisfies start + size == end and size >= 0. Other
+// scheduling constraints refer to this constraint by its index. In a mixed
+// model its start, end and size may be real affine expressions.
 message IntervalConstraintProto {
   LinearExpressionProto start = 4;
   LinearExpressionProto end = 5;
@@ -384,10 +400,10 @@ message ConstraintProto {
     // variables. By convention, because we can just remove terms equal to one,
     // the empty product forces the target to be one.
     //
-    // Note that the solver checks for potential integer overflow. So the
-    // product of the maximum absolute value of all the terms (using the initial
-    // domain) should fit on an int64. Otherwise the model will be declared
-    // invalid.
+    // In a mixed model the target and factors may be real and multiplication
+    // is over the reals. For an integer product the solver checks that the
+    // product of the maximum absolute values of the terms (using their initial
+    // domains) fits in int64.
     LinearArgumentProto int_prod = 11;
 
     // The lin_max constraint forces the target to equal the maximum of all
@@ -502,10 +518,15 @@ message CpObjectiveProto {
   int64 integer_before_offset = 7;
   int64 integer_after_offset = 9;
   int64 integer_scaling_factor = 8;
+
+  // Optional union of real intervals for sum(coeffs[i] * vars[i]), before
+  // offset or scaling_factor is applied. Mutually exclusive with domain.
+  // A present empty real_domain makes the model infeasible.
+  RealDomainProto real_domain = 10;
 }
 
 // A linear floating point objective: sum coeffs[i] * vars[i] + offset.
-// Note that the variable can still only take integer values.
+// Continuous presolve also accepts real variables in the objective.
 message FloatObjectiveProto {
   repeated int32 vars = 1;
   repeated double coeffs = 2;
@@ -572,6 +593,12 @@ message DecisionStrategyProto {
 message PartialVariableAssignment {
   repeated int32 vars = 1;
   repeated int64 values = 2;
+
+  // Optional continuous hints. Every real_vars entry is the index of a real
+  // variable and the corresponding real_values entry is finite. An index must
+  // occur at most once across both lists of variables.
+  repeated int32 real_vars = 3;
+  repeated double real_values = 4;
 }
 
 // A permutation of integers encoded as a list of cycles, hence the "sparse"

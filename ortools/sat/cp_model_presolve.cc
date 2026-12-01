@@ -59,8 +59,10 @@
 #include "ortools/sat/cp_model.pb.h"
 #include "ortools/sat/cp_model_canonical_checker.h"
 #include "ortools/sat/cp_model_checker.h"
+#include "ortools/sat/cp_model_copy.h"
 #include "ortools/sat/cp_model_expand.h"
 #include "ortools/sat/cp_model_mapping.h"
+#include "ortools/sat/cp_model_postsolve.h"
 #include "ortools/sat/cp_model_symmetries.h"
 #include "ortools/sat/cp_model_utils.h"
 #include "ortools/sat/diffn_util.h"
@@ -8227,6 +8229,92 @@ FeasibilityStatus CpModelPresolver::CanonicalizeConstraintsLazily() {
   return kOk;
 }
 
+namespace {
+// Keep only constraints over integral variables. In this relaxation every
+// original solution still extends to an integer solution (real slots are
+// unused dummies). Hence reductions preserving ALL solutions of the relaxation
+// apply to the original integer domains, even when a mixed row shares a column.
+FeasibilityStatus PresolveDiscreteRestrictions(PresolveContext* context) {
+  const CpModelProto& source = context->WorkingModel();
+  auto has_real_reference = [&](const ConstraintProto& ct) {
+    if (ct.has_linear() && ct.linear().has_real_domain()) return true;
+    for (const int v : UsedVariables(ct)) {
+      if (context->DomainOf(v).IsReal()) return true;
+    }
+    // Node dimensions do not participate in UsedVariables().
+    if (ct.has_routes()) {
+      for (const auto& dim : ct.routes().dimensions()) {
+        for (const auto& expr : dim.exprs()) {
+          for (const int v : expr.vars()) {
+            if (context->DomainOf(PositiveRef(v)).IsReal()) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  CpModelProto relaxation;
+  bool nonempty = false;
+  for (const ConstraintProto& ct : source.constraints()) {
+    // Preserve constraint indices, including forward interval references.
+    auto* dst = relaxation.add_constraints();
+    if (ct.constraint_case() == ConstraintProto::CONSTRAINT_NOT_SET ||
+        has_real_reference(ct))
+      continue;
+    bool uses_real_interval = false;
+    for (const int i : UsedIntervals(ct)) {
+      if (has_real_reference(source.constraints(i))) {
+        uses_real_interval = true;
+        break;
+      }
+    }
+    if (uses_real_interval) continue;
+    *dst = ct;
+    nonempty = true;
+  }
+  if (!nonempty || context->time_limit()->LimitReached()) return kOk;
+  for (const Domain& d : context->AllDomains()) {
+    FillDomainInProto(d.IsReal() ? Domain(0) : d, relaxation.add_variables());
+  }
+  if (!ValidateCpModel(relaxation).empty()) return kOk;
+
+  Model local;
+  local.Register<TimeLimit>(context->time_limit());
+  auto* params = local.GetOrCreate<SatParameters>();
+  params->set_keep_all_feasible_solutions_in_presolve(true);
+  params->set_symmetry_level(0);
+  params->set_cp_model_probing_level(0);
+  params->set_max_presolve_iterations(
+      context->params().max_presolve_iterations());
+  CpModelProto reduced, mapping;
+  if (CopyModel(relaxation, true, &reduced, &local).unsat()) return kUnsat;
+  PresolveContext integer_context(&local, &reduced, &mapping);
+  std::vector<int> indices;
+  const CpSolverStatus status = PresolveCpModel(&integer_context, &indices);
+  if (status == CpSolverStatus::INFEASIBLE) return kUnsat;
+  if (status != CpSolverStatus::UNKNOWN ||
+      context->time_limit()->LimitReached())
+    return kOk;
+  std::vector<Domain> bounds;
+  for (const auto& var : reduced.variables()) {
+    bounds.push_back(ReadDomainFromProto(var));
+  }
+  CpSolverResponse response;
+  FillTightenedDomainInResponse(relaxation, mapping, indices, bounds, &response,
+                                context->logger());
+  for (int v = 0; v < response.tightened_variables_size(); ++v) {
+    if (context->DomainOf(v).IsReal()) continue;
+    if (context
+            ->IntersectDomainWith(
+                v, ReadDomainFromProto(response.tightened_variables(v)))
+            .unsat()) {
+      return kUnsat;
+    }
+  }
+  return kOk;
+}
+}  // namespace
+
 // The presolve works as follow:
 //
 // First stage:
@@ -8243,6 +8331,75 @@ FeasibilityStatus CpModelPresolver::CanonicalizeConstraintsLazily() {
 // - Everything will be remapped so that only the variables appearing in some
 //   constraints will be kept and their index will be in [0, num_new_variables).
 CpSolverStatus CpModelPresolver::Presolve() {
+  if (context_->UsesDomainPropagation() ||
+      HasContinuousDomain(context_->WorkingModel())) {
+    context_->UseDomainPropagationWithIdentityMapping();
+    const std::string error = ValidateMixedCpModel(context_->WorkingModel());
+    if (!error.empty()) {
+      SOLVER_LOG(logger_, error);
+      return CpSolverStatus::MODEL_INVALID;
+    }
+    if (!ClosedRealInterval::SupportsOutwardRounding()) {
+      SOLVER_LOG(logger_,
+                 "Mixed presolve requires outward-rounded arithmetic.");
+      return CpSolverStatus::MODEL_INVALID;
+    }
+    if (context_->InitializeNewDomains().unsat()) return InfeasibleStatus();
+    for (const int lit : context_->WorkingModel().assumptions()) {
+      if (context_->SetLiteralToTrue(lit).unsat()) return InfeasibleStatus();
+    }
+    if (context_->params().fix_variables_to_their_hinted_value()) {
+      const auto& hint = context_->WorkingModel().solution_hint();
+      for (int i = 0; i < hint.vars_size(); ++i) {
+        if (context_->IntersectDomainWith(hint.vars(i), Domain(hint.values(i)))
+                .unsat())
+          return InfeasibleStatus();
+      }
+      for (int i = 0; i < hint.real_vars_size(); ++i) {
+        const double point = hint.real_values(i);
+        if (context_
+                ->IntersectDomainWith(
+                    hint.real_vars(i),
+                    Domain::FromRealIntervals({{point, point}}))
+                .unsat())
+          return InfeasibleStatus();
+      }
+    }
+    // Keep the full graph, all guards, and the original variable space. Rules
+    // relying on encodings, integer complements or integral postsolve records
+    // are ineligible. The shared single-constraint dispatcher handles the rest.
+    if (context_->params().cp_model_presolve()) {
+      for (int pass = 0; pass < context_->params().max_presolve_iterations();
+           ++pass) {
+        context_->ResetModifiedDomains();
+        if (!time_limit_->LimitReached() &&
+            context_->PropagateMixedObjectiveDomain().unsat()) {
+          return InfeasibleStatus();
+        }
+        for (int c = 0; c < context_->NumConstraints(); ++c) {
+          if (time_limit_->LimitReached()) break;
+          if (constraint_presolver_->PresolveOneConstraint(c).unsat()) {
+            return InfeasibleStatus();
+          }
+        }
+        const auto& modified = context_->ModifiedDomains();
+        const bool revisit_integers =
+            pass == 0 ||
+            std::any_of(modified.begin(), modified.end(),
+                        [&](int v) { return !context_->DomainOf(v).IsReal(); });
+        if (revisit_integers && !time_limit_->LimitReached() &&
+            PresolveDiscreteRestrictions(context_).unsat()) {
+          return InfeasibleStatus();
+        }
+        if (time_limit_->LimitReached() || context_->ModifiedDomains().empty())
+          break;
+      }
+    }
+    context_->SnapshotVariablesToMappingModel();
+    postsolve_mapping_->resize(context_->NumVariables());
+    std::iota(postsolve_mapping_->begin(), postsolve_mapping_->end(), 0);
+    return CpSolverStatus::UNKNOWN;
+  }
   // Initialize the initial context.working_model domains.
   //
   // Note that we did some basic presolving during the first copy of the model.

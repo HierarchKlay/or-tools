@@ -41,6 +41,12 @@ namespace sat {
 std::string ValidateCpModel(const CpModelProto& model,
                             bool after_presolve = false);
 
+// Validates the mathematical roles and indices in a mixed presolve model.
+// Boolean literals, element indices, automaton symbols, inverse operands,
+// integer division and modulo retain their discrete types. Objectives, hints
+// and search metadata can be retained even when no search is requested.
+std::string ValidateMixedCpModel(const CpModelProto& model);
+
 // Some validation (in particular the floating point objective) requires reading
 // parameters.
 //
