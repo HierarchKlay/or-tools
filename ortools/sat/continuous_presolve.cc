@@ -71,9 +71,9 @@ double AddBound(double a, double b, bool upper) {
 }
 
 bool SupportsOutwardRounding() {
-#if !defined(FLT_EVAL_METHOD) || \
+#if !defined(FLT_EVAL_METHOD) ||                      \
     (FLT_EVAL_METHOD != 0 && FLT_EVAL_METHOD != 1) || \
-    defined(__FAST_MATH__) || defined(_M_FP_FAST) || \
+    defined(__FAST_MATH__) || defined(_M_FP_FAST) ||  \
     (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0)
   // x87 extended intermediates and reassociation can both lose the stored
   // binary64 rounding residual, even when the thread rounds to nearest.
