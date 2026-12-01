@@ -113,8 +113,7 @@ def run_public(runner, work, model, extra=""):
     in_file, out_file = work / "input.pb.txt", work / "response.txt"
     in_file.write_text(model)
     out_file.unlink(missing_ok=True)
-    params = ("num_workers:1 stop_after_presolve:true fill_tightened_domains_in_response:true "
-              "ignore_names:false")
+    params = "num_workers:1 stop_after_presolve:true fill_tightened_domains_in_response:true"
     cmd = [runner, f"--input={in_file}", f"--output={out_file}", f"--params={params} {extra}"]
     proc = subprocess.run(cmd, text=True, capture_output=True, timeout=30)
     if proc.returncode not in (0, 20) or not out_file.exists():

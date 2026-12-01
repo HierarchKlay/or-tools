@@ -4164,7 +4164,13 @@ CpSolverResponse SolveCpModel(const CpModelProto& model_proto, Model* model) {
         response.set_status(PresolveCpModel(&context, &indices));
         if (response.status() == CpSolverStatus::UNKNOWN &&
             params.fill_tightened_domains_in_response()) {
-          *response.mutable_tightened_variables() = working.variables();
+          // The working copy may omit names. As in integer postsolve, attach
+          // the tightened domains to the caller's original variable records.
+          *response.mutable_tightened_variables() = model_proto.variables();
+          for (int i = 0; i < model_proto.variables_size(); ++i) {
+            FillDomainInProto(context.DomainOf(i),
+                              response.mutable_tightened_variables(i));
+          }
         }
       }
     }

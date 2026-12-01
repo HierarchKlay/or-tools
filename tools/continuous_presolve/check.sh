@@ -7,7 +7,7 @@ if [[ $# -lt 3 || $# -gt 4 ]]; then
 fi
 case "${4:-sat}" in
   sat) suites='^cxx_(sat|util)_.*_test$' ;;
-  native) suites='^cxx_.*_test$' ;;
+  native) suites='^cxx_' ;;
   *) echo "Unknown native test scope: $4" >&2; exit 2 ;;
 esac
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -29,15 +29,16 @@ cmake --build "$original_build" --parallel "$jobs" --target sat_runner
 cmake -S "$root" -B "$candidate_build" "${options[@]}"
 ctest --test-dir "$candidate_build" --show-only=json-v1 -R "$suites" \
   > "$candidate_build/selected-ctest.json"
-# The CMake test helper registers "cxx_<target>". Query the configured tree
-# so newly registered suites are picked up on the same run.
+# The CMake test helper registers "cxx_<target>". The packing fixture has a
+# different test and executable name because it supplies a data-file argument.
 targets=$(python3 - "$candidate_build/selected-ctest.json" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as registry:
     suites = json.load(registry)["tests"]
-names = [s["name"][4:] for s in suites
+fixtures = {"cxx_packing_vector_bin_packing": "vector_bin_packing"}
+names = [fixtures.get(s["name"], s["name"][4:]) for s in suites
          if not any(p["name"] == "DISABLED" and p["value"] for p in s.get("properties", []))]
 if not names:
     sys.exit("No enabled CTest suites found in requested scope.")
