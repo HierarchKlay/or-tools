@@ -35,3 +35,7 @@ python3 "$scripts/compare_integer_models.py" --source-root "$original" \
   --baseline "$original_build/bin/sat_runner" --candidate "$candidate_build/bin/sat_runner"
 python3 "$scripts/check_real_arithmetic.py" --tool "$candidate_build/bin/continuous_presolve"
 "$candidate_build/bin/continuous_presolve" < "$scripts/mixed_max.textproto"
+# Verify the mixed schema cannot enter the standard integer search.
+response="$candidate_build/mixed-model-integer-response.txt"
+"$candidate_build/bin/sat_runner" --input="$scripts/mixed_max.textproto" --output="$response"
+grep -qx 'status: MODEL_INVALID' "$response"

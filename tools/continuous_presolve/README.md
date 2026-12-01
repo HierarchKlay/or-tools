@@ -13,6 +13,7 @@ cmake -S . -B build-real -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DUSE_COINOR=OFF -DUSE_SCIP=OFF -DUSE_HIGHS=OFF -DUSE_PDLP=OFF -DUSE_XPRESS=OFF
 cmake --build build-real --parallel 3 --target continuous_presolve sat_continuous_presolve_test
 build-real/bin/continuous_presolve < tools/continuous_presolve/mixed_max.textproto
+ctest --test-dir build-real --output-on-failure -R '^cxx_sat_continuous_presolve_test$'
 ```
 
 样例包含 `x + z = 2.5` 和 `peak = max(x,z)`。预期输出将连续变量 `x` 固定到 0.5、整数 `z` 固定到 2、连续变量 `peak` 固定到 2。CLI 从标准输入读取 textproto，成功写出残余模型并返回 0；输入无效返回 2；证明不可行返回 3。返回模型只表示尚未证伪。

@@ -75,8 +75,13 @@ def run_models(runner, models, timeout):
             process = subprocess.run(
                 args, cwd=work, capture_output=True, text=True, timeout=timeout
             )
-            if process.returncode:
-                raise ValueError(f"{runner}: {name}\n{process.stderr[-3000:]}")
+            # sat_runner uses SAT competition exit codes even for CpModelProto.
+            expected_code = 20 if status == "INFEASIBLE" else 10
+            if process.returncode != expected_code:
+                raise ValueError(
+                    f"{runner}: {name} returned {process.returncode}, expected "
+                    f"{expected_code}\n{process.stderr[-3000:]}"
+                )
             response = (work / "response.txt").read_text()
             fields = dict(re.findall(r"^(\w+): (\S+)$", response, re.MULTILINE))
             if fields.get("status") != status:
