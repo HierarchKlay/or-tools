@@ -15,8 +15,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -130,10 +132,10 @@ std::ostream& operator<<(std::ostream& out,
 }
 
 std::ostream& operator<<(std::ostream& out, const Domain& domain) {
-  return out << IntervalsAsString(domain);
+  return out << domain.ToString();
 }
 
-Domain::Domain(int64_t value) : intervals_({{value, value}}) {}
+Domain::Domain(int64_t value) : data_(IntegerIntervalList{{value, value}}) {}
 
 // NOTE(user): We spare significant time if we use an initializer here, because
 // InlineVector<1> is able to recognize the fast path or "exactly one element".
@@ -151,11 +153,67 @@ inline ClosedInterval UncheckedClosedInterval(int64_t s, int64_t e) {
 }  // namespace
 
 Domain::Domain(int64_t left, int64_t right)
-    : intervals_({UncheckedClosedInterval(left, right)}) {
-  if (left > right) intervals_.clear();
+    : data_(IntegerIntervalList{UncheckedClosedInterval(left, right)}) {
+  if (left > right) IntegerIntervals().clear();
 }
 
 Domain Domain::AllValues() { return Domain(kint64min, kint64max); }
+
+bool ClosedRealInterval::IsValid() const {
+  constexpr double infinity = std::numeric_limits<double>::infinity();
+  return start <= end && start != infinity && end != -infinity;
+}
+
+Domain Domain::FromRealIntervals(absl::Span<const ClosedRealInterval> input) {
+  Domain result;
+  auto& intervals =
+      result.data_.emplace<RealIntervalList>(input.begin(), input.end());
+  for (const auto& interval : intervals) CHECK(interval.IsValid());
+  std::sort(intervals.begin(), intervals.end(),
+            [](const auto& a, const auto& b) { return a.start < b.start; });
+  std::size_t count = 0;
+  for (const ClosedRealInterval interval : intervals) {
+    if (count > 0 && interval.start <= intervals[count - 1].end) {
+      intervals[count - 1].end =
+          std::max(intervals[count - 1].end, interval.end);
+    } else {
+      intervals[count++] = interval;
+    }
+  }
+  intervals.resize(count);
+  return result;
+}
+
+Domain Domain::AllReals() {
+  constexpr double infinity = std::numeric_limits<double>::infinity();
+  return FromRealIntervals({{-infinity, infinity}});
+}
+
+absl::Span<const ClosedRealInterval> Domain::RealIntervals() const {
+  CHECK(IsReal()) << "This operation requires a real domain";
+  return std::get<RealIntervalList>(data_);
+}
+
+double Domain::RealMin() const {
+  const auto intervals = RealIntervals();
+  CHECK(!intervals.empty());
+  return intervals.front().start;
+}
+
+double Domain::RealMax() const {
+  const auto intervals = RealIntervals();
+  CHECK(!intervals.empty());
+  return intervals.back().end;
+}
+
+bool Domain::ContainsReal(double value) const {
+  const auto intervals = RealIntervals();
+  if (!std::isfinite(value)) return false;
+  const auto it = std::lower_bound(intervals.begin(), intervals.end(), value,
+                                   [](const ClosedRealInterval& interval,
+                                      double v) { return interval.end < v; });
+  return it != intervals.end() && it->start <= value;
+}
 
 Domain Domain::LowerOrEqual(int64_t value) { return Domain(kint64min, value); }
 
@@ -166,13 +224,14 @@ Domain Domain::GreaterOrEqual(int64_t value) {
 Domain Domain::FromValues(std::vector<int64_t> values) {
   std::sort(values.begin(), values.end());
   Domain result;
+  auto& output = result.IntegerIntervals();
   for (const int64_t v : values) {
-    if (result.intervals_.empty() || v > result.intervals_.back().end + 1) {
-      result.intervals_.push_back({v, v});
+    if (output.empty() || v > output.back().end + 1) {
+      output.push_back({v, v});
     } else {
-      result.intervals_.back().end = v;
+      output.back().end = v;
     }
-    if (result.intervals_.back().end == kint64max) {
+    if (output.back().end == kint64max) {
       break;
     }
   }
@@ -181,9 +240,10 @@ Domain Domain::FromValues(std::vector<int64_t> values) {
 
 Domain Domain::FromIntervals(absl::Span<const ClosedInterval> intervals) {
   Domain result;
-  result.intervals_.assign(intervals.begin(), intervals.end());
-  SortAndRemoveInvalidIntervals(&result.intervals_);
-  UnionOfSortedIntervals(&result.intervals_);
+  auto& output = result.IntegerIntervals();
+  output.assign(intervals.begin(), intervals.end());
+  SortAndRemoveInvalidIntervals(&output);
+  UnionOfSortedIntervals(&output);
   return result;
 }
 
@@ -191,12 +251,13 @@ Domain Domain::FromFlatSpanOfIntervals(
     absl::Span<const int64_t> flat_intervals) {
   DCHECK(flat_intervals.size() % 2 == 0) << flat_intervals.size();
   Domain result;
-  result.intervals_.reserve(flat_intervals.size() / 2);
+  auto& output = result.IntegerIntervals();
+  output.reserve(flat_intervals.size() / 2);
   for (int i = 0; i < flat_intervals.size(); i += 2) {
-    result.intervals_.push_back({flat_intervals[i], flat_intervals[i + 1]});
+    output.push_back({flat_intervals[i], flat_intervals[i + 1]});
   }
-  SortAndRemoveInvalidIntervals(&result.intervals_);
-  UnionOfSortedIntervals(&result.intervals_);
+  SortAndRemoveInvalidIntervals(&output);
+  UnionOfSortedIntervals(&output);
   return result;
 }
 
@@ -207,49 +268,57 @@ Domain Domain::FromFlatIntervals(const std::vector<int64_t>& flat_intervals) {
 Domain Domain::FromVectorIntervals(
     const std::vector<std::vector<int64_t>>& intervals) {
   Domain result;
+  auto& output = result.IntegerIntervals();
   for (const std::vector<int64_t>& interval : intervals) {
     if (interval.size() == 1) {
-      result.intervals_.push_back({interval[0], interval[0]});
+      output.push_back({interval[0], interval[0]});
     } else {
       DCHECK_EQ(interval.size(), 2);
-      result.intervals_.push_back({interval[0], interval[1]});
+      output.push_back({interval[0], interval[1]});
     }
   }
-  SortAndRemoveInvalidIntervals(&result.intervals_);
-  UnionOfSortedIntervals(&result.intervals_);
+  SortAndRemoveInvalidIntervals(&output);
+  UnionOfSortedIntervals(&output);
   return result;
 }
 
-bool Domain::IsEmpty() const { return intervals_.empty(); }
+bool Domain::IsEmpty() const { return NumIntervals() == 0; }
 
-bool Domain::IsFixed() const { return Min() == Max(); }
+bool Domain::IsFixed() const {
+  if (IsReal()) {
+    const auto intervals = RealIntervals();
+    return intervals.size() == 1 && intervals[0].start == intervals[0].end;
+  }
+  return Min() == Max();
+}
 
 int64_t Domain::Size() const {
+  const auto& intervals = IntegerIntervals();
   int64_t size = 0;
-  for (const ClosedInterval interval : intervals_) {
+  for (const ClosedInterval interval : intervals) {
     size = operations_research::CapAdd(
         size, operations_research::CapSub(interval.end, interval.start));
   }
   // Because the intervals are closed on both side above, with miss 1 per
   // interval.
-  size = operations_research::CapAdd(size, intervals_.size());
+  size = operations_research::CapAdd(size, intervals.size());
   return size;
 }
 
 int64_t Domain::Min() const {
   DCHECK(!IsEmpty());
-  return intervals_.front().start;
+  return IntegerIntervals().front().start;
 }
 
 int64_t Domain::Max() const {
   DCHECK(!IsEmpty());
-  return intervals_.back().end;
+  return IntegerIntervals().back().end;
 }
 
 int64_t Domain::SmallestValue() const {
   DCHECK(!IsEmpty());
   int64_t result = Min();
-  for (const ClosedInterval interval : intervals_) {
+  for (const ClosedInterval interval : IntegerIntervals()) {
     if (interval.start <= 0 && interval.end >= 0) return 0;
     for (const int64_t b : {interval.start, interval.end}) {
       if (b > 0 && b <= std::abs(result)) result = b;
@@ -260,7 +329,7 @@ int64_t Domain::SmallestValue() const {
 }
 
 Domain Domain::PartAroundZero() const {
-  for (const ClosedInterval interval : intervals_) {
+  for (const ClosedInterval interval : IntegerIntervals()) {
     if (interval.start <= 0 && interval.end >= 0) {
       return Domain(interval.start, interval.end);
     }
@@ -270,13 +339,14 @@ Domain Domain::PartAroundZero() const {
 
 // TODO(user): Use std::upper_bound() like in ValueAtOrBefore() ?
 int64_t Domain::ClosestValue(int64_t wanted) const {
+  const auto& intervals = IntegerIntervals();
   DCHECK(!IsEmpty());
-  if (wanted <= intervals_[0].start) {
-    return intervals_[0].start;
+  if (wanted <= intervals[0].start) {
+    return intervals[0].start;
   }
   int64_t best_point;
   int64_t best_distance;
-  for (const ClosedInterval interval : intervals_) {
+  for (const ClosedInterval interval : intervals) {
     if (interval.start <= wanted && wanted <= interval.end) {
       return wanted;
     } else if (interval.start >= wanted) {
@@ -291,41 +361,44 @@ int64_t Domain::ClosestValue(int64_t wanted) const {
 }
 
 int64_t Domain::ValueAtOrBefore(int64_t input) const {
+  const auto& intervals = IntegerIntervals();
   // Because we only compare by start and there is no duplicate starts, this
   // should be the next interval after the one that has a chance to contains
   // value.
-  auto it = std::upper_bound(intervals_.begin(), intervals_.end(),
+  auto it = std::upper_bound(intervals.begin(), intervals.end(),
                              ClosedInterval(input, input));
-  if (it == intervals_.begin()) return input;
+  if (it == intervals.begin()) return input;
   --it;
   return input <= it->end ? input : it->end;
 }
 
 int64_t Domain::ValueAtOrAfter(int64_t input) const {
+  const auto& intervals = IntegerIntervals();
   // Because we only compare by start and there is no duplicate starts, this
   // should be the next interval after the one that has a chance to contains
   // value.
-  auto it = std::upper_bound(intervals_.begin(), intervals_.end(),
+  auto it = std::upper_bound(intervals.begin(), intervals.end(),
                              ClosedInterval(input, input));
-  if (it == intervals_.end()) return input;
+  if (it == intervals.end()) return input;
   const int64_t candidate = it->start;
-  if (it == intervals_.begin()) return candidate;
+  if (it == intervals.begin()) return candidate;
   --it;
   return input <= it->end ? input : candidate;
 }
 
 int64_t Domain::FixedValue() const {
   DCHECK(IsFixed());
-  return intervals_.front().start;
+  return IntegerIntervals().front().start;
 }
 
 bool Domain::Contains(int64_t value) const {
+  const auto& intervals = IntegerIntervals();
   // Because we only compare by start and there is no duplicate starts, this
   // should be the next interval after the one that has a chance to contains
   // value.
-  auto it = std::upper_bound(intervals_.begin(), intervals_.end(),
+  auto it = std::upper_bound(intervals.begin(), intervals.end(),
                              ClosedInterval(value, value));
-  if (it == intervals_.begin()) return false;
+  if (it == intervals.begin()) return false;
   --it;
   return value <= it->end;
 }
@@ -333,7 +406,7 @@ bool Domain::Contains(int64_t value) const {
 // TODO(user): Deal with overflow.
 int64_t Domain::Distance(int64_t value) const {
   int64_t min_distance = kint64max;
-  for (const ClosedInterval interval : intervals_) {
+  for (const ClosedInterval interval : IntegerIntervals()) {
     if (value >= interval.start && value <= interval.end) return 0;
     if (interval.start > value) {
       min_distance = std::min(min_distance, interval.start - value);
@@ -345,55 +418,67 @@ int64_t Domain::Distance(int64_t value) const {
   return min_distance;
 }
 
-bool Domain::IsIncludedIn(const Domain& domain) const {
-  int i = 0;
-  const auto& others = domain.intervals_;
-  for (const ClosedInterval interval : intervals_) {
-    // Find the unique interval in others that contains interval if any.
-    for (; i < others.size() && interval.end > others[i].end; ++i) {
-    }
-    if (i == others.size()) return false;
-    if (interval.start < others[i].start) return false;
+namespace {
+template <typename Intervals>
+bool IncludedIntervals(const Intervals& a, const Intervals& b) {
+  std::size_t j = 0;
+  for (const auto& interval : a) {
+    while (j < b.size() && b[j].end < interval.end) ++j;
+    if (j == b.size() || b[j].start > interval.start) return false;
   }
   return true;
 }
 
-bool Domain::OverlapsWith(const Domain& domain) const {
-  const auto& a = intervals_;
-  const auto& b = domain.intervals_;
-  for (int i = 0, j = 0; i < a.size() && j < b.size();) {
-    if (a[i].start <= b[j].start) {
-      if (a[i].end < b[j].start) {
-        // Empty intersection. We advance past the first interval.
-        ++i;
-      } else {  // a[i].end >= b[j].start
-        return true;
-      }
-    } else {  // a[i].start > b[i].start.
-      // We do the exact same thing as above, but swapping a and b.
-      if (b[j].end < a[i].start) {
-        ++j;
-      } else {  // b[j].end >= a[i].start
-        return true;
-      }
+template <typename Intervals, typename Callback>
+bool VisitIntersections(const Intervals& a, const Intervals& b,
+                        Callback visit) {
+  std::size_t i = 0;
+  std::size_t j = 0;
+  while (i < a.size() && j < b.size()) {
+    const auto start = std::max(a[i].start, b[j].start);
+    const auto end = std::min(a[i].end, b[j].end);
+    if (start <= end && visit(start, end)) return true;
+    if (a[i].end <= b[j].end) {
+      ++i;
+    } else {
+      ++j;
     }
   }
   return false;
 }
+}  // namespace
+
+bool Domain::IsIncludedIn(const Domain& domain) const {
+  CHECK_EQ(IsReal(), domain.IsReal());
+  if (IsReal())
+    return IncludedIntervals(RealIntervals(), domain.RealIntervals());
+  return IncludedIntervals(IntegerIntervals(), domain.IntegerIntervals());
+}
+
+bool Domain::OverlapsWith(const Domain& domain) const {
+  CHECK_EQ(IsReal(), domain.IsReal());
+  const auto stop = [](auto, auto) { return true; };
+  if (IsReal())
+    return VisitIntersections(RealIntervals(), domain.RealIntervals(), stop);
+  return VisitIntersections(absl::MakeConstSpan(IntegerIntervals()),
+                            absl::MakeConstSpan(domain.IntegerIntervals()),
+                            stop);
+}
 
 Domain Domain::Complement() const {
   Domain result;
+  auto& output = result.IntegerIntervals();
   int64_t next_start = kint64min;
-  result.intervals_.reserve(intervals_.size() + 1);
-  for (const ClosedInterval& interval : intervals_) {
+  output.reserve(IntegerIntervals().size() + 1);
+  for (const ClosedInterval& interval : IntegerIntervals()) {
     if (interval.start != kint64min) {
-      result.intervals_.push_back({next_start, interval.start - 1});
+      output.push_back({next_start, interval.start - 1});
     }
     if (interval.end == kint64max) return result;
     next_start = interval.end + 1;
   }
-  result.intervals_.push_back({next_start, kint64max});
-  DCHECK(IntervalsAreSortedAndNonAdjacent(result.intervals_));
+  output.push_back({next_start, kint64max});
+  DCHECK(IntervalsAreSortedAndNonAdjacent(output));
   return result;
 }
 
@@ -404,64 +489,60 @@ Domain Domain::Negation() const {
 }
 
 void Domain::NegateInPlace() {
-  if (intervals_.empty()) return;
-  std::reverse(intervals_.begin(), intervals_.end());
-  if (intervals_.back().end == kint64min) {
-    // corner-case
-    intervals_.pop_back();
+  if (IsReal()) {
+    auto& intervals = std::get<RealIntervalList>(data_);
+    std::reverse(intervals.begin(), intervals.end());
+    for (auto& interval : intervals)
+      interval = {-interval.end, -interval.start};
+    return;
   }
-  for (ClosedInterval& ref : intervals_) {
+  auto& intervals = IntegerIntervals();
+  if (intervals.empty()) return;
+  std::reverse(intervals.begin(), intervals.end());
+  if (intervals.back().end == kint64min) {
+    // corner-case
+    intervals.pop_back();
+  }
+  for (ClosedInterval& ref : intervals) {
     std::swap(ref.start, ref.end);
     ref.start = ref.start == kint64min ? kint64max : -ref.start;
     ref.end = ref.end == kint64min ? kint64max : -ref.end;
   }
-  DCHECK(IntervalsAreSortedAndNonAdjacent(intervals_));
+  DCHECK(IntervalsAreSortedAndNonAdjacent(intervals));
 }
 
 Domain Domain::IntersectionWith(const Domain& domain) const {
-  Domain result;
-  const auto& a = intervals_;
-  const auto& b = domain.intervals_;
-  for (int i = 0, j = 0; i < a.size() && j < b.size();) {
-    if (a[i].start <= b[j].start) {
-      if (a[i].end < b[j].start) {
-        // Empty intersection. We advance past the first interval.
-        ++i;
-      } else {  // a[i].end >= b[j].start
-        // Non-empty intersection: push back the intersection of these two, and
-        // advance past the first interval to finish.
-        if (a[i].end <= b[j].end) {
-          result.intervals_.push_back({b[j].start, a[i].end});
-          ++i;
-        } else {  // a[i].end > b[j].end.
-          result.intervals_.push_back({b[j].start, b[j].end});
-          ++j;
-        }
-      }
-    } else {  // a[i].start > b[i].start.
-      // We do the exact same thing as above, but swapping a and b.
-      if (b[j].end < a[i].start) {
-        ++j;
-      } else {  // b[j].end >= a[i].start
-        if (b[j].end <= a[i].end) {
-          result.intervals_.push_back({a[i].start, b[j].end});
-          ++j;
-        } else {  // a[i].end > b[j].end.
-          result.intervals_.push_back({a[i].start, a[i].end});
-          ++i;
-        }
-      }
-    }
+  CHECK_EQ(IsReal(), domain.IsReal());
+  if (!IsReal() && NumIntervals() == 1 && domain.NumIntervals() == 1) {
+    const auto& a = IntegerIntervals().front();
+    const auto& b = domain.IntegerIntervals().front();
+    return Domain(std::max(a.start, b.start), std::min(a.end, b.end));
   }
-  DCHECK(IntervalsAreSortedAndNonAdjacent(result.intervals_));
+  Domain result;
+  if (IsReal()) {
+    auto& output = result.data_.emplace<RealIntervalList>();
+    VisitIntersections(RealIntervals(), domain.RealIntervals(),
+                       [&](double left, double right) {
+                         output.push_back({left, right});
+                         return false;
+                       });
+  } else {
+    auto& output = result.IntegerIntervals();
+    VisitIntersections(absl::MakeConstSpan(IntegerIntervals()),
+                       absl::MakeConstSpan(domain.IntegerIntervals()),
+                       [&](int64_t left, int64_t right) {
+                         output.push_back({left, right});
+                         return false;
+                       });
+  }
   return result;
 }
 
 std::optional<int64_t> Domain::UniqueValueNotIn(const Domain& other) const {
   std::optional<int64_t> result;
   int i = 0;
-  const auto& to_exclude = other.intervals_;
-  for (auto [start, end] : intervals_) {
+  const auto& to_exclude = other.IntegerIntervals();
+  for (auto [start, end] : IntegerIntervals()) {
     while (start <= end) {
       // find the first interval with to_exclude[i].end >= start.
       while (i < to_exclude.size() && to_exclude[i].end < start) ++i;
@@ -494,46 +575,56 @@ std::optional<int64_t> Domain::UniqueValueNotIn(const Domain& other) const {
 }
 
 Domain Domain::UnionWith(const Domain& domain) const {
+  CHECK_EQ(IsReal(), domain.IsReal());
+  if (IsReal()) {
+    const auto a = RealIntervals();
+    const auto b = domain.RealIntervals();
+    RealIntervalList intervals(a.begin(), a.end());
+    intervals.insert(intervals.end(), b.begin(), b.end());
+    return FromRealIntervals(intervals);
+  }
   Domain result;
-  const auto& a = intervals_;
-  const auto& b = domain.intervals_;
-  result.intervals_.resize(a.size() + b.size());
-  std::merge(a.begin(), a.end(), b.begin(), b.end(), result.intervals_.begin());
-  UnionOfSortedIntervals(&result.intervals_);
+  auto& output = result.IntegerIntervals();
+  const auto& a = IntegerIntervals();
+  const auto& b = domain.IntegerIntervals();
+  output.resize(a.size() + b.size());
+  std::merge(a.begin(), a.end(), b.begin(), b.end(), output.begin());
+  UnionOfSortedIntervals(&output);
   return result;
 }
 
 // TODO(user): Use a better algorithm.
 Domain Domain::AdditionWith(const Domain& domain) const {
   Domain result;
+  auto& output = result.IntegerIntervals();
 
-  const auto& a = intervals_;
-  const auto& b = domain.intervals_;
-  result.intervals_.reserve(a.size() * b.size());
+  const auto& a = IntegerIntervals();
+  const auto& b = domain.IntegerIntervals();
+  output.reserve(a.size() * b.size());
   for (const ClosedInterval& i : a) {
     for (const ClosedInterval& j : b) {
       if (i.start > 0 && j.start > 0) {
         if (AddOverflows(i.start, j.start)) continue;  // empty.
-        result.intervals_.push_back({i.start + j.start, CapAdd(i.end, j.end)});
+        output.push_back({i.start + j.start, CapAdd(i.end, j.end)});
       } else if (i.end < 0 && j.end < 0) {
         if (AddOverflows(i.end, j.end)) continue;  // empty.
-        result.intervals_.push_back({CapAdd(i.start, j.start), i.end + j.end});
+        output.push_back({CapAdd(i.start, j.start), i.end + j.end});
       } else {
-        result.intervals_.push_back(
-            {CapAdd(i.start, j.start), CapAdd(i.end, j.end)});
+        output.push_back({CapAdd(i.start, j.start), CapAdd(i.end, j.end)});
       }
     }
   }
 
   // The sort is not needed if one of the list is of size 1.
   if (a.size() > 1 && b.size() > 1) {
-    std::sort(result.intervals_.begin(), result.intervals_.end());
+    std::sort(output.begin(), output.end());
   }
-  UnionOfSortedIntervals(&result.intervals_);
+  UnionOfSortedIntervals(&output);
   return result;
 }
 
 Domain Domain::RelaxIfTooComplex() const {
+  CHECK(!IsReal());
   if (NumIntervals() > kDomainComplexityLimit) {
     return Domain(Min(), Max());
   } else {
@@ -542,8 +633,9 @@ Domain Domain::RelaxIfTooComplex() const {
 }
 
 Domain Domain::MultiplicationBy(int64_t coeff, bool* exact) const {
+  const auto& intervals = IntegerIntervals();
   if (exact != nullptr) *exact = true;
-  if (intervals_.empty()) return {};
+  if (intervals.empty()) return {};
   if (coeff == 0) return Domain(0);
 
   const int64_t abs_coeff = std::abs(coeff);
@@ -554,17 +646,18 @@ Domain Domain::MultiplicationBy(int64_t coeff, bool* exact) const {
   }
 
   Domain result;
+  auto& output = result.IntegerIntervals();
   if (abs_coeff > 1) {
     const int64_t max_value = kint64max / abs_coeff;
     const int64_t min_value = kint64min / abs_coeff;
-    result.intervals_.reserve(size_if_non_trivial);
-    for (const ClosedInterval& i : intervals_) {
+    output.reserve(size_if_non_trivial);
+    for (const ClosedInterval& i : intervals) {
       for (int64_t v = i.start;; ++v) {
         // We ignore anything that overflow.
         if (v >= min_value && v <= max_value) {
           // Because abs_coeff > 1, all new values are disjoint.
           const int64_t new_value = v * abs_coeff;
-          result.intervals_.push_back({new_value, new_value});
+          output.push_back({new_value, new_value});
         }
 
         // This is to avoid doing ++v when v is kint64max!
@@ -579,28 +672,32 @@ Domain Domain::MultiplicationBy(int64_t coeff, bool* exact) const {
 }
 
 Domain Domain::ContinuousMultiplicationBy(int64_t coeff) const {
+  CHECK(!IsReal());
   Domain result = *this;
+  auto& output = result.IntegerIntervals();
   if (coeff < 0) {
-    std::reverse(result.intervals_.begin(), result.intervals_.end());
-    for (ClosedInterval& i : result.intervals_) {
+    std::reverse(output.begin(), output.end());
+    for (ClosedInterval& i : output) {
       const int64_t new_start = CapProd(i.end, coeff);
       i.end = CapProd(i.start, coeff);
       i.start = new_start;
     }
   } else {
-    for (ClosedInterval& i : result.intervals_) {
+    for (ClosedInterval& i : output) {
       i.start = CapProd(i.start, coeff);
       i.end = CapProd(i.end, coeff);
     }
   }
-  UnionOfSortedIntervals(&result.intervals_);
+  UnionOfSortedIntervals(&output);
   return result;
 }
 
 Domain Domain::ContinuousMultiplicationBy(const Domain& domain) const {
   Domain result;
-  for (const ClosedInterval& i : this->intervals_) {
-    for (const ClosedInterval& j : domain.intervals_) {
+  auto& output = result.IntegerIntervals();
+  const auto& rhs = domain.IntegerIntervals();
+  for (const ClosedInterval& i : IntegerIntervals()) {
+    for (const ClosedInterval& j : rhs) {
       ClosedInterval new_interval;
       const int64_t a = CapProd(i.start, j.start);
       const int64_t b = CapProd(i.end, j.end);
@@ -608,47 +705,51 @@ Domain Domain::ContinuousMultiplicationBy(const Domain& domain) const {
       const int64_t d = CapProd(i.end, j.start);
       new_interval.start = std::min({a, b, c, d});
       new_interval.end = std::max({a, b, c, d});
-      result.intervals_.push_back(new_interval);
+      output.push_back(new_interval);
     }
   }
-  std::sort(result.intervals_.begin(), result.intervals_.end());
-  UnionOfSortedIntervals(&result.intervals_);
+  std::sort(output.begin(), output.end());
+  UnionOfSortedIntervals(&output);
   return result;
 }
 
 Domain Domain::DivisionBy(int64_t coeff) const {
+  CHECK(!IsReal());
   CHECK_NE(coeff, 0);
   Domain result = *this;
+  auto& output = result.IntegerIntervals();
   const int64_t abs_coeff = std::abs(coeff);
-  for (ClosedInterval& i : result.intervals_) {
+  for (ClosedInterval& i : output) {
     i.start = i.start / abs_coeff;
     i.end = i.end / abs_coeff;
   }
-  UnionOfSortedIntervals(&result.intervals_);
+  UnionOfSortedIntervals(&output);
   if (coeff < 0) result.NegateInPlace();
   return result;
 }
 
 Domain Domain::InverseMultiplicationBy(const int64_t coeff) const {
+  CHECK(!IsReal());
   if (coeff == 0) {
     return Contains(0) ? Domain::AllValues() : Domain();
   }
   Domain result = *this;
+  auto& output = result.IntegerIntervals();
   int new_size = 0;
   const int64_t abs_coeff = std::abs(coeff);
-  for (const ClosedInterval& i : result.intervals_) {
+  for (const ClosedInterval& i : output) {
     const int64_t start = CeilRatio(i.start, abs_coeff);
     const int64_t end = FloorRatio(i.end, abs_coeff);
     if (start > end) continue;
-    if (new_size > 0 && start == result.intervals_[new_size - 1].end + 1) {
-      result.intervals_[new_size - 1].end = end;
+    if (new_size > 0 && start == output[new_size - 1].end + 1) {
+      output[new_size - 1].end = end;
     } else {
-      result.intervals_[new_size++] = {start, end};
+      output[new_size++] = {start, end};
     }
   }
-  result.intervals_.resize(new_size);
-  result.intervals_.shrink_to_fit();
-  DCHECK(IntervalsAreSortedAndNonAdjacent(result.intervals_));
+  output.resize(new_size);
+  output.shrink_to_fit();
+  DCHECK(IntervalsAreSortedAndNonAdjacent(output));
   if (coeff < 0) result.NegateInPlace();
   return result;
 }
@@ -674,6 +775,8 @@ Domain ModuloHelper(int64_t min, int64_t max, const Domain& modulo) {
 }  // namespace
 
 Domain Domain::PositiveModuloBySuperset(const Domain& modulo) const {
+  CHECK(!IsReal());
+  CHECK(!modulo.IsReal());
   if (IsEmpty()) return Domain();
   CHECK_GT(modulo.Min(), 0);
   const int64_t max_mod = modulo.Max() - 1;
@@ -688,6 +791,8 @@ Domain Domain::PositiveModuloBySuperset(const Domain& modulo) const {
 }
 
 Domain Domain::DivisionBySuperset(const Domain& divisor) const {
+  CHECK(!IsReal());
+  CHECK(!divisor.IsReal());
   if (IsEmpty() || divisor.IsEmpty()) return Domain();
   // The division takes its extreme values either on the extreme values of the
   // dividend and the extreme values of the divisor or the closest the divisor
@@ -727,19 +832,20 @@ Domain Domain::DivisionBySuperset(const Domain& divisor) const {
 }
 
 Domain Domain::SquareSuperset() const {
+  CHECK(!IsReal());
   if (IsEmpty()) return Domain();
   const Domain abs_domain =
       IntersectionWith({0, kint64max})
           .UnionWith(Negation().IntersectionWith({0, kint64max}));
   if (abs_domain.Size() >= kDomainComplexityLimit) {
     Domain result;
-    result.intervals_.reserve(abs_domain.NumIntervals());
+    auto& output = result.IntegerIntervals();
+    output.reserve(abs_domain.NumIntervals());
     for (const auto& interval : abs_domain) {
-      result.intervals_.push_back(
-          ClosedInterval(CapProd(interval.start, interval.start),
-                         CapProd(interval.end, interval.end)));
+      output.push_back(ClosedInterval(CapProd(interval.start, interval.start),
+                                      CapProd(interval.end, interval.end)));
     }
-    UnionOfSortedIntervals(&result.intervals_);
+    UnionOfSortedIntervals(&output);
     return result;
   } else {
     std::vector<int64_t> values;
@@ -804,6 +910,7 @@ ClosedInterval EvaluateQuadraticProdInterval(int64_t a, int64_t b, int64_t c,
 
 Domain Domain::QuadraticSuperset(int64_t a, int64_t b, int64_t c,
                                  int64_t d) const {
+  CHECK(!IsReal());
   if (IsEmpty()) return Domain();
 
   if (Size() < kDomainComplexityLimit) {
@@ -825,13 +932,14 @@ Domain Domain::QuadraticSuperset(int64_t a, int64_t b, int64_t c,
   }
 
   Domain result;
-  result.intervals_.reserve(NumIntervals());
-  for (const auto& interval : intervals_) {
-    result.intervals_.push_back(EvaluateQuadraticProdInterval(
-        a, b, c, d, interval.start, interval.end));
+  auto& output = result.IntegerIntervals();
+  output.reserve(NumIntervals());
+  for (const auto& interval : IntegerIntervals()) {
+    output.push_back(EvaluateQuadraticProdInterval(a, b, c, d, interval.start,
+                                                   interval.end));
   }
-  std::sort(result.intervals_.begin(), result.intervals_.end());
-  UnionOfSortedIntervals(&result.intervals_);
+  std::sort(output.begin(), output.end());
+  UnionOfSortedIntervals(&output);
   return result;
 }
 
@@ -840,28 +948,31 @@ Domain Domain::QuadraticSuperset(int64_t a, int64_t b, int64_t c,
 //  - Take the two extreme points (min and max) in interval \inter implied.
 //  - Append to result [min, max] if these points exists.
 Domain Domain::SimplifyUsingImpliedDomain(const Domain& implied_domain) const {
+  CHECK(!IsReal());
+  const auto& implied_intervals = implied_domain.IntegerIntervals();
   Domain result;
+  auto& output = result.IntegerIntervals();
   if (implied_domain.IsEmpty()) return result;
 
   int i = 0;
   int64_t min_point;
   int64_t max_point;
   bool started = false;
-  for (const ClosedInterval interval : intervals_) {
+  for (const ClosedInterval interval : IntegerIntervals()) {
     // We only "close" the new result interval if it cannot be extended by
     // implied_domain.Complement(). The only extension possible look like:
     // interval_:    ...]   [....
     // implied :   ...]       [...  i  ...]
-    if (started && implied_domain.intervals_[i].start < interval.start) {
-      result.intervals_.push_back({min_point, max_point});
+    if (started && implied_intervals[i].start < interval.start) {
+      output.push_back({min_point, max_point});
       started = false;
     }
 
     // Find the two extreme points in interval \inter implied_domain.
     // Always stop the loop at the first interval with and end strictly greater
     // that interval.end.
-    for (; i < implied_domain.intervals_.size(); ++i) {
-      const ClosedInterval current = implied_domain.intervals_[i];
+    for (; i < implied_intervals.size(); ++i) {
+      const ClosedInterval current = implied_intervals[i];
       if (current.end >= interval.start && current.start <= interval.end) {
         // Current and interval have a non-empty intersection.
         const int64_t inter_max = std::min(interval.end, current.end);
@@ -878,18 +989,18 @@ Domain Domain::SimplifyUsingImpliedDomain(const Domain& implied_domain) const {
       }
       if (current.end > interval.end) break;
     }
-    if (i == implied_domain.intervals_.size()) break;
+    if (i == implied_intervals.size()) break;
   }
   if (started) {
-    result.intervals_.push_back({min_point, max_point});
+    output.push_back({min_point, max_point});
   }
-  DCHECK(IntervalsAreSortedAndNonAdjacent(result.intervals_));
+  DCHECK(IntervalsAreSortedAndNonAdjacent(output));
   return result;
 }
 
 std::vector<int64_t> Domain::FlattenedIntervals() const {
   std::vector<int64_t> result;
-  for (const ClosedInterval& interval : intervals_) {
+  for (const ClosedInterval& interval : IntegerIntervals()) {
     result.push_back(interval.start);
     result.push_back(interval.end);
   }
@@ -897,8 +1008,18 @@ std::vector<int64_t> Domain::FlattenedIntervals() const {
 }
 
 bool Domain::operator<(const Domain& other) const {
-  const auto& d1 = intervals_;
-  const auto& d2 = other.intervals_;
+  if (IsReal() != other.IsReal()) return !IsReal();
+  if (IsReal()) {
+    const auto a = RealIntervals();
+    const auto b = other.RealIntervals();
+    return std::lexicographical_compare(
+        a.begin(), a.end(), b.begin(), b.end(),
+        [](const auto& x, const auto& y) {
+          return x.start < y.start || (x.start == y.start && x.end < y.end);
+        });
+  }
+  const auto& d1 = IntegerIntervals();
+  const auto& d2 = other.IntegerIntervals();
   const int common_size = std::min(d1.size(), d2.size());
   for (int i = 0; i < common_size; ++i) {
     const ClosedInterval& i1 = d1[i];
@@ -911,7 +1032,15 @@ bool Domain::operator<(const Domain& other) const {
   return d1.size() < d2.size();
 }
 
-std::string Domain::ToString() const { return IntervalsAsString(intervals_); }
+std::string Domain::ToString() const {
+  if (!IsReal()) return IntervalsAsString(IntegerIntervals());
+  std::string out = "R";
+  if (IsEmpty()) return out + "[]";
+  for (const auto interval : RealIntervals()) {
+    out += absl::StrFormat("[%.17g,%.17g]", interval.start, interval.end);
+  }
+  return out;
+}
 
 int64_t SumOfKMinValueInDomain(const Domain& domain, int k) {
   int64_t current_sum = 0.0;

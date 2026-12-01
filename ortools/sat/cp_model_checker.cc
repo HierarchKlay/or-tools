@@ -103,6 +103,11 @@ bool LiteralReferenceIsValid(const CpModelProto& model, int reference) {
 
 std::string ValidateIntegerVariable(const CpModelProto& model, int v) {
   const IntegerVariableProto& proto = model.variables(v);
+  if (proto.has_real_domain()) {
+    return absl::StrCat("var #", v,
+                        " has a real domain. Use the continuous "
+                        "presolve entry point.");
+  }
   if (proto.domain_size() == 0) {
     return absl::StrCat("var #", v,
                         " has no domain(): ", ProtobufShortDebugString(proto));
@@ -278,6 +283,10 @@ std::string ValidateLinearExpression(const CpModelProto& model,
 std::string ValidateLinearConstraint(const CpModelProto& model,
                                      const ConstraintProto& ct,
                                      bool after_presolve) {
+  if (ct.linear().has_real_domain()) {
+    return "Linear row has a real domain. Use the continuous presolve entry "
+           "point.";
+  }
   if (!DomainInProtoIsValid(ct.linear())) {
     return absl::StrCat("Invalid domain in constraint : ",
                         ProtobufShortDebugString(ct));
@@ -319,6 +328,26 @@ std::string ValidateLinearConstraint(const CpModelProto& model,
     }
   }
   return "";
+}
+
+// Validates the wire representation without canonicalizing malformed input.
+bool RealDomainIsValid(const RealDomainProto& domain) {
+  if (domain.intervals_size() % 2 != 0) return false;
+  for (int i = 0; i < domain.intervals_size(); i += 2) {
+    const ClosedRealInterval interval{domain.intervals(i),
+                                      domain.intervals(i + 1)};
+    if (!interval.IsValid()) return false;
+    if (i > 0 && domain.intervals(i - 1) >= interval.start) return false;
+  }
+  return true;
+}
+
+template <typename Terms>
+bool MixedTermsAreValid(const Terms& terms, int num_variables) {
+  if (terms.vars_size() != terms.coeffs_size()) return false;
+  return absl::c_all_of(terms.vars(), [num_variables](int var) {
+    return var >= 0 && var < num_variables;
+  });
 }
 
 std::string ValidateIntModConstraint(const CpModelProto& model,
@@ -1419,6 +1448,106 @@ std::string ValidateInputCpModel(const SatParameters& params,
                                        model.floating_point_objective()));
   }
   return "";
+}
+
+std::string ValidateMixedCpModel(const CpModelProto& model) {
+  const bool has_real_input =
+      absl::c_any_of(
+          model.variables(),
+          [](const IntegerVariableProto& v) { return v.has_real_domain(); }) ||
+      absl::c_any_of(model.constraints(), [](const ConstraintProto& ct) {
+        return ct.has_linear() && ct.linear().has_real_domain();
+      });
+  if (!has_real_input) return ValidateInputCpModel(SatParameters(), model);
+  if (model.has_objective() || model.has_floating_point_objective() ||
+      model.has_solution_hint() || !model.search_strategy().empty() ||
+      model.has_symmetry()) {
+    return "Continuous presolve currently supports satisfaction models without "
+           "objectives, solution hints, search strategies, or symmetry data.";
+  }
+
+  // Keep every index (including interval references) stable in this temporary
+  // copy. The standard validator can then check the entire integer submodel.
+  // The copy is used only for validation and never for propagation.
+  CpModelProto integer_part = model;
+  for (int v = 0; v < model.variables_size(); ++v) {
+    const auto& var = model.variables(v);
+    if (!var.has_real_domain()) continue;
+    if (!var.domain().empty() || var.real_domain().intervals().empty() ||
+        !RealDomainIsValid(var.real_domain())) {
+      return absl::StrCat(
+          "Invalid real domain or conflicting integer domain "
+          "on variable #",
+          v);
+    }
+    FillDomainInProto(int64_t{0}, integer_part.mutable_variables(v));
+  }
+
+  // Test validity before indexing, including for INT32_MIN literal references.
+  const auto is_real_ref = [&model](int ref) {
+    return VariableReferenceIsValid(model, ref) &&
+           model.variables(PositiveRef(ref)).has_real_domain();
+  };
+  if (absl::c_any_of(model.assumptions(), is_real_ref)) {
+    return "A real variable cannot be an assumption literal.";
+  }
+  for (int c = 0; c < model.constraints_size(); ++c) {
+    const ConstraintProto& ct = model.constraints(c);
+    const IndexReferences refs = GetReferencesUsedByConstraint(ct);
+    if (absl::c_any_of(refs.literals, is_real_ref) ||
+        absl::c_any_of(ct.enforcement_literal(), is_real_ref)) {
+      return absl::StrCat("A real variable cannot be a literal in constraint #",
+                          c);
+    }
+    // Routes' auxiliary dimension expressions are intentionally excluded from
+    // GetReferencesUsedByConstraint().
+    if (ct.has_routes()) {
+      for (const auto& dim : ct.routes().dimensions()) {
+        for (const auto& expr : dim.exprs()) {
+          if (absl::c_any_of(expr.vars(), is_real_ref)) {
+            return absl::StrCat("Real route dimensions are unsupported in #",
+                                c);
+          }
+        }
+      }
+    }
+    if (!absl::c_any_of(refs.variables, is_real_ref) &&
+        !(ct.has_linear() && ct.linear().has_real_domain())) {
+      continue;
+    }
+    if (ct.has_linear()) {
+      const auto& row = ct.linear();
+      if (!row.has_real_domain() || !row.domain().empty() ||
+          !RealDomainIsValid(row.real_domain()) ||
+          !MixedTermsAreValid(row, model.variables_size())) {
+        return absl::StrCat("Mixed linear constraint #", c,
+                            " requires valid terms and an explicit real RHS "
+                            "domain in place of the integer domain.");
+      }
+    } else if (ct.has_lin_max()) {
+      const auto& arg = ct.lin_max();
+      if (!arg.has_target() || arg.exprs().empty() ||
+          !MixedTermsAreValid(arg.target(), model.variables_size())) {
+        return absl::StrCat(
+            "Invalid target or empty expression list in mixed "
+            "lin_max constraint #",
+            c);
+      }
+      for (const auto& expr : arg.exprs()) {
+        if (!MixedTermsAreValid(expr, model.variables_size())) {
+          return absl::StrCat("Invalid expression in mixed lin_max #", c);
+        }
+      }
+    } else {
+      return absl::StrCat(
+          "Continuous presolve supports real variables only "
+          "in linear and lin_max constraints (constraint #",
+          c, ").");
+    }
+    // Leave enforcement literals in place for ordinary index/Boolean checks.
+    integer_part.mutable_constraints(c)->clear_constraint();
+  }
+  return ValidateCpModel(integer_part);
 }
 
 #undef RETURN_IF_NOT_EMPTY

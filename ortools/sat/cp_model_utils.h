@@ -252,6 +252,9 @@ inline void RemoveVariablesFromInterval(const CpModelProto& model_proto,
 // The domain is expected to be encoded as a sorted disjoint interval list.
 template <typename ProtoWithDomain>
 bool DomainInProtoContains(const ProtoWithDomain& proto, int64_t value) {
+  if constexpr (requires { proto.has_real_domain(); }) {
+    CHECK(!proto.has_real_domain()) << "Integer domain required";
+  }
   for (int i = 0; i < proto.domain_size(); i += 2) {
     if (value >= proto.domain(i) && value <= proto.domain(i + 1)) return true;
   }
@@ -262,6 +265,19 @@ bool DomainInProtoContains(const ProtoWithDomain& proto, int64_t value) {
 template <typename ProtoWithDomain>
 void FillDomainInProto(const Domain& domain, ProtoWithDomain* proto) {
   proto->clear_domain();
+  if constexpr (requires { proto->mutable_real_domain(); }) {
+    if (domain.IsReal()) {
+      auto* bounds = proto->mutable_real_domain()->mutable_intervals();
+      bounds->Clear();
+      bounds->Reserve(2 * domain.NumIntervals());
+      for (const ClosedRealInterval interval : domain.RealIntervals()) {
+        bounds->Add(interval.start);
+        bounds->Add(interval.end);
+      }
+      return;
+    }
+    proto->clear_real_domain();
+  }
   proto->mutable_domain()->Reserve(2 * domain.NumIntervals());
   for (const ClosedInterval& interval : domain) {
     proto->add_domain(interval.start);
@@ -271,6 +287,9 @@ void FillDomainInProto(const Domain& domain, ProtoWithDomain* proto) {
 
 template <typename ProtoWithDomain>
 void FillDomainInProto(int64_t lb, int64_t ub, ProtoWithDomain* proto) {
+  if constexpr (requires { proto->clear_real_domain(); }) {
+    proto->clear_real_domain();
+  }
   proto->clear_domain();
   proto->mutable_domain()->Reserve(2);
   proto->add_domain(lb);
@@ -279,15 +298,25 @@ void FillDomainInProto(int64_t lb, int64_t ub, ProtoWithDomain* proto) {
 
 template <typename ProtoWithDomain>
 void FillDomainInProto(int64_t value, ProtoWithDomain* proto) {
-  proto->clear_domain();
-  proto->mutable_domain()->Reserve(2);
-  proto->add_domain(value);
-  proto->add_domain(value);
+  FillDomainInProto(value, value, proto);
 }
 
 // Reads a Domain from the domain field of a proto.
 template <typename ProtoWithDomain>
 Domain ReadDomainFromProto(const ProtoWithDomain& proto) {
+  if constexpr (requires { proto.has_real_domain(); }) {
+    if (proto.has_real_domain()) {
+      CHECK_EQ(proto.domain_size(), 0);
+      const auto& bounds = proto.real_domain().intervals();
+      CHECK_EQ(bounds.size() % 2, 0);
+      std::vector<ClosedRealInterval> intervals;
+      intervals.reserve(bounds.size() / 2);
+      for (int i = 0; i < bounds.size(); i += 2) {
+        intervals.push_back({bounds[i], bounds[i + 1]});
+      }
+      return Domain::FromRealIntervals(intervals);
+    }
+  }
   return Domain::FromFlatSpanOfIntervals(proto.domain());
 }
 
@@ -297,6 +326,9 @@ Domain ReadDomainFromProto(const ProtoWithDomain& proto) {
 // TODO(user): work directly on the Domain class instead.
 template <typename ProtoWithDomain>
 std::vector<int64_t> AllValuesInDomain(const ProtoWithDomain& proto) {
+  if constexpr (requires { proto.has_real_domain(); }) {
+    CHECK(!proto.has_real_domain()) << "Cannot enumerate a continuous domain";
+  }
   std::vector<int64_t> result;
   for (int i = 0; i < proto.domain_size(); i += 2) {
     for (int64_t v = proto.domain(i); v <= proto.domain(i + 1); ++v) {

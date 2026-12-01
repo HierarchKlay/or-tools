@@ -15,8 +15,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
 #include <utility>
@@ -98,6 +100,58 @@ TEST(IntervalsAreSortedAndNonAdjacentTest, NoOverflow) {
       {{kint64min, kint64max}, {kint64max, kint64max}}));
   EXPECT_FALSE(IntervalsAreSortedAndNonAdjacent(
       {{kint64min, kint64min}, {kint64min, kint64max}}));
+}
+
+TEST(RealDomainTest, TouchingIntervalsMergeAndRealGapsSurvive) {
+  constexpr double infinity = std::numeric_limits<double>::infinity();
+  const double after_one = std::nextafter(1.0, infinity);
+  const Domain d = Domain::FromRealIntervals(
+      {{4, infinity}, {after_one, 2}, {0, 0.5}, {0.5, 1}, {5, 6}});
+  EXPECT_TRUE(d.IsReal());
+  EXPECT_FALSE(d.IsFixed());
+  EXPECT_EQ(d.NumIntervals(), 3);
+  EXPECT_EQ(d.RealMin(), 0.0);
+  EXPECT_EQ(d.RealMax(), infinity);
+  EXPECT_TRUE(d.ContainsReal(0.25));
+  EXPECT_FALSE(d.ContainsReal(3.0));
+  EXPECT_FALSE(d.ContainsReal(infinity));
+  EXPECT_FALSE(d.ContainsReal(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_FALSE(Domain::FromRealIntervals({{1, after_one}}).IsIncludedIn(d));
+  EXPECT_TRUE(d.IsIncludedIn(Domain::AllReals()));
+  EXPECT_EQ(d.UnionWith(Domain::FromRealIntervals({{1, after_one}})),
+            Domain::FromRealIntervals({{0, 2}, {4, infinity}}));
+}
+
+TEST(RealDomainTest, IntersectionRetainsTypeAndHoles) {
+  const auto a = Domain::FromRealIntervals({{0, 0.25}, {0.75, 1}});
+  const auto b = Domain::FromRealIntervals({{0.25, 0.75}});
+  const auto c = a.IntersectionWith(b);
+  EXPECT_EQ(c, Domain::FromRealIntervals({{0.25, 0.25}, {0.75, 0.75}}));
+  EXPECT_TRUE(a.OverlapsWith(b));
+  const auto point = c.IntersectionWith(Domain::FromRealIntervals({{0, 0.5}}));
+  EXPECT_TRUE(point.IsFixed());
+  EXPECT_EQ(point.RealMin(), 0.25);
+  const auto empty = c.IntersectionWith(Domain::FromRealIntervals({{0, 0}}));
+  EXPECT_TRUE(empty.IsEmpty());
+  EXPECT_TRUE(empty.IsReal());
+  EXPECT_NE(empty, Domain());
+  EXPECT_TRUE(empty.IsIncludedIn(a));
+  EXPECT_FALSE(empty.OverlapsWith(a));
+  EXPECT_EQ(a.Negation(), Domain::FromRealIntervals({{-1, -0.75}, {-0.25, 0}}));
+}
+
+TEST(RealDomainTest, InvalidEndpointsAndIntegerOnlyOperations) {
+  constexpr double infinity = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE((ClosedRealInterval{1, 0}).IsValid());
+  EXPECT_FALSE((ClosedRealInterval{infinity, infinity}).IsValid());
+  EXPECT_FALSE((ClosedRealInterval{-infinity, -infinity}).IsValid());
+  EXPECT_FALSE((ClosedRealInterval{std::nan(""), 1}).IsValid());
+  const Domain real = Domain::FromRealIntervals({{0, 1}});
+  EXPECT_NE(Domain(0, 1), real);
+  EXPECT_DEATH_IF_SUPPORTED(real.HasTwoValues(), "integer domain");
+  EXPECT_DEATH_IF_SUPPORTED((void)real.Complement(), "integer domain");
+  EXPECT_DEATH_IF_SUPPORTED((void)real.IntersectionWith(Domain(0, 1)),
+                            "IsReal");
 }
 
 TEST(DomainTest, ToStringTest) {

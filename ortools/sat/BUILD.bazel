@@ -904,6 +904,45 @@ or_cc_test(
 )
 
 or_cc_library(
+    name = "continuous_presolve",
+    srcs = ["continuous_presolve.cc"],
+    hdrs = ["continuous_presolve.h"],
+    copts = SAFE_FP_CODE,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":cp_model_cc_proto",
+        ":cp_model_checker",
+        ":cp_model_utils",
+        "//ortools/util:sorted_interval_list",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+or_cc_binary(
+    name = "continuous_presolve_main",
+    srcs = ["continuous_presolve_main.cc"],
+    deps = [
+        ":continuous_presolve",
+        ":cp_model_cc_proto",
+        "@protobuf",
+    ],
+)
+
+or_cc_test(
+    name = "continuous_presolve_test",
+    size = "small",
+    srcs = ["continuous_presolve_test.cc"],
+    deps = [
+        ":continuous_presolve",
+        ":cp_model_cc_proto",
+        ":cp_model_checker",
+        "//ortools/base:gmock_main",
+    ],
+)
+
+or_cc_library(
     name = "cp_model_canonical_checker",
     srcs = ["cp_model_canonical_checker.cc"],
     hdrs = ["cp_model_canonical_checker.h"],
